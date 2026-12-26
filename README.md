@@ -10,12 +10,16 @@
 
 <p align="center">
   <b>Маленькая фоновая прога для Windows.</b><br/>
-  Если кнопка сама нажимается два раза (<code>приветт</code>, <code>helloo</code>) или ты промахнулся по буквам (<code>пирвет</code>, <code>превет</code>, <code>спасиба</code>) — тихо чинит это прямо во время ввода.
+  Если кнопка сама нажимается два раза (<code>приветт</code>, <code>helloo</code>)<br/>
+  или ты промахнулся по буквам (<code>пирвет</code>, <code>превет</code>, <code>спасиба</code>) — тихо чинит прямо во время ввода.
 </p>
 
-| Память (RAM) | Нагрузка (CPU) | Размер `.exe` | Интернет и логи |
-| :---: | :---: | :---: | :---: |
-| **~12 МБ** | **0%** в простое | **10.5 МБ** | **Нет** |
+<p align="center">
+  <img src="https://img.shields.io/badge/RAM-~12%20%D0%9C%D0%91-2ecc71?style=for-the-badge&labelColor=1b222c" alt="RAM ~12 МБ" />
+  <img src="https://img.shields.io/badge/CPU-0%25%20%D0%B2%20%D0%BF%D1%80%D0%BE%D1%81%D1%82%D0%BE%D0%B5-2ecc71?style=for-the-badge&labelColor=1b222c" alt="CPU 0%" />
+  <img src="https://img.shields.io/badge/EXE-10.5%20%D0%9C%D0%91-2d3748?style=for-the-badge&labelColor=1b222c" alt="EXE 10.5 МБ" />
+  <img src="https://img.shields.io/badge/%D0%9B%D0%BE%D0%B3%D0%B8%20%D0%B8%20%D1%81%D0%B5%D1%82%D1%8C-%D0%9D%D0%95%D0%A2-2d3748?style=for-the-badge&labelColor=1b222c" alt="Без логов и сети" />
+</p>
 
 <p align="center">
   <sub>Для понимания: одна вкладка браузера или Discord обычно едят в десятки раз больше.<br/>Написано на чистом Rust — запускается мгновенно и вообще не ощущается на ПК.</sub>
