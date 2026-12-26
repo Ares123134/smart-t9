@@ -1,0 +1,550 @@
+//! Zero-allocation Bayesian Noisy-Channel correction engine (v2).
+//!
+//! Fixes every v1 flaw:
+//! - Applies `channel_prior` BEFORE checking acceptance thresholds (`posterior_gain >= threshold`).
+//! - Uses `morph_bloom` to protect rare valid Russian wordforms (`ротации`, `непереключаемость`, etc.).
+//! - Short-word guard (`len <= 4`) prevents mangling slang (`вайб`, `кста`, `спс`, `чот`, `акк`, `прод`)
+//!   while still collapsing chatter doubles (`щасс -> щас`) and fixing top-frequency typos (`teh -> the`).
+//! - Adds phonetic/vowel confusion (`PhoneticSub`) + bounded 2-vowel reduction (`Vowel2`) so
+//!   `превет -> привет`, `спасиба -> спасибо`, `харашо -> хорошо`, `пажалуйста -> пожалуйста`,
+//!   `понемаю -> понимаю`, `канечно -> конечно` fix cleanly instead of chopping off letters!
+//! - Heavy boundary penalties on `Delete`/`Insert` prevent `превет -> ревет` and `вайб -> вай`.
+//! - Uses fixed `[char; 40]` stack buffers everywhere (zero heap alloc in normal word analysis!).
+
+use crate::adaptive::{KeyTimingTracker, UserProfile};
+use crate::config::Config;
+use crate::layout::{
+    detect_case, detect_script, fill_adjacent_keys, normalize_char, phonetic_confusions,
+    preserve_yo_case, vowel_alt, Script, WordCase,
+};
+use crate::model::LanguageModel;
+
+const MAX_WORD: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditKind {
+    DoubleCollapse,
+    MultiCollapse,
+    Transpose,
+    Delete,
+    Substitute,
+    PhoneticSub,
+    Insert,
+    Vowel2,
+}
+
+#[derive(Debug, Clone)]
+pub struct Correction {
+    pub original: String,
+    pub fixed: String,
+    pub kind: EditKind,
+    pub typed_score: f32,
+    pub best_score: f32,
+    pub posterior_gain: f32,
+    pub timing_bonus: f32,
+    pub removed_indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnalysisResult {
+    pub typed_score: f32,
+    pub typed_known: bool,
+    pub typed_has_uni: bool,
+    pub typed_is_morph: bool,
+    pub typed_char_lp: f32,
+    pub correction: Option<Correction>,
+    pub skipped_reason: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+struct BestCand {
+    chars: [char; MAX_WORD],
+    len: usize,
+    kind: EditKind,
+    cand_score: f32,
+    timing_bonus: f32,
+    posterior_gain: f32,
+    removed: [u8; 8],
+    removed_len: usize,
+}
+
+pub fn analyze_word(
+    original: &str,
+    char_gaps_ms: &[u32],
+    cfg: &Config,
+    model: &LanguageModel,
+    user: &UserProfile,
+    timing: &KeyTimingTracker,
+) -> AnalysisResult {
+    let mut raw_buf = [0 as char; MAX_WORD];
+    let mut len = 0usize;
+    for c in original.chars() {
+        if len >= MAX_WORD {
+            return skip("too_long");
+        }
+        raw_buf[len] = c;
+        len += 1;
+    }
+    if len < 2 {
+        return skip("too_short");
+    }
+    let chars = &raw_buf[..len];
+
+    let script = detect_script(chars);
+    if script == Script::Other {
+        return skip("non_alpha_or_mixed_script");
+    }
+
+    let case = detect_case(chars);
+    if case == WordCase::Mixed {
+        return skip("mixed_case_identifier");
+    }
+
+    let mut norm_buf = [0 as char; MAX_WORD];
+    for i in 0..len {
+        norm_buf[i] = normalize_char(chars[i]);
+    }
+    let norm = &norm_buf[..len];
+
+    let (typed_score, typed_uni_opt, typed_char_lp) = model.score_word(norm, script, cfg.unigram_weight);
+    let typed_has_uni = typed_uni_opt.is_some();
+    let typed_is_morph = model.is_morph_word(norm);
+    let typed_known = typed_has_uni || typed_is_morph;
+
+    // Collect duplicate letter slots with suspiciously short hardware gap.
+    let mut suspect_idx = [0u8; 16];
+    let mut suspect_gap = [0u32; 16];
+    let mut suspect_len = 0usize;
+    for i in 1..len {
+        if norm[i] == norm[i - 1] {
+            let g = char_gaps_ms.get(i).copied().unwrap_or(999);
+            if g < cfg.chatter_suspect_ms && suspect_len < suspect_idx.len() {
+                suspect_idx[suspect_len] = i as u8;
+                suspect_gap[suspect_len] = g;
+                suspect_len += 1;
+            }
+        }
+    }
+    let has_suspect_dup = suspect_len > 0;
+
+    // Never touch short ALL_CAPS acronyms unless hardware chatter flagged a duplicate letter.
+    if case == WordCase::Upper && len <= 5 && !has_suspect_dup {
+        return AnalysisResult {
+            typed_score,
+            typed_known,
+            typed_has_uni,
+            typed_is_morph,
+            typed_char_lp,
+            correction: None,
+            skipped_reason: Some("short_acronym"),
+        };
+    }
+
+    // Dedicated undo-protection table (never evicted by ordinary words).
+    if user.is_undo_protected(norm) {
+        return AnalysisResult {
+            typed_score,
+            typed_known,
+            typed_has_uni,
+            typed_is_morph,
+            typed_char_lp,
+            correction: None,
+            skipped_reason: Some("user_undo_protected"),
+        };
+    }
+
+    // Unknown words accepted >= 3 times by the user are treated as personal slang/names.
+    if !typed_known && user.accept_count(norm) >= 3 && !has_suspect_dup {
+        return AnalysisResult {
+            typed_score,
+            typed_known,
+            typed_has_uni,
+            typed_is_morph,
+            typed_char_lp,
+            correction: None,
+            skipped_reason: Some("user_accepted_word"),
+        };
+    }
+
+    // Expressive elongation guard (`даааа`, `привееет`, `блииин`): normal gaps => keep.
+    if has_long_run_without_chatter(norm, char_gaps_ms, cfg.chatter_suspect_ms) {
+        return AnalysisResult {
+            typed_score,
+            typed_known,
+            typed_has_uni,
+            typed_is_morph,
+            typed_char_lp,
+            correction: None,
+            skipped_reason: Some("expressive_elongation"),
+        };
+    }
+
+    let is_short = len <= cfg.short_word_guard_len;
+    let mut best: Option<BestCand> = None;
+
+    let consider = |best: &mut Option<BestCand>,
+                    cand: &[char],
+                    kind: EditKind,
+                    timing_bonus: f32,
+                    channel_prior: f32,
+                    removed: &[u8]| {
+        if cand.is_empty() || cand.len() > MAX_WORD || cand == norm {
+            return;
+        }
+        let (cand_score, cand_uni_opt, _) = model.score_word(cand, script, cfg.unigram_weight);
+        let cand_has_uni = cand_uni_opt.is_some();
+        let cand_uni_lp = cand_uni_opt.unwrap_or(-99.0);
+
+        match kind {
+            EditKind::DoubleCollapse | EditKind::MultiCollapse => {
+                // Unknown target (`киллаура`, `фуллстек`): without real hardware chatter timing,
+                // never blindly collapse unseen double letters between two unknown strings.
+                if !cand_has_uni && timing_bonus < 0.8 {
+                    return;
+                }
+                // Protect legitimate corpus/dictionary doubles (`оттуда`, `класс`, `акк`, `оффлайн`, `address`):
+                // require genuine fast bounce timing AND an overwhelming posterior win.
+                if typed_known && (timing_bonus < 1.2 || (cand_score + timing_bonus + channel_prior - typed_score) < 5.5) {
+                    return;
+                }
+            }
+            EditKind::Transpose | EditKind::Delete | EditKind::Substitute | EditKind::PhoneticSub | EditKind::Insert | EditKind::Vowel2 => {
+                if !cfg.autocorrect_typos || typed_known || !cand_has_uni {
+                    return;
+                }
+                // Short-word guard: protect slang (`вайб`, `спс`, `кста`, `чот`, `акк`, `прод`)
+                // while still allowing ultra-high-frequency fixes like `teh -> the`!
+                if is_short && cand_uni_lp < -7.5 {
+                    return;
+                }
+                // Never replace a plausible unknown word with an obscure low-freq corpus word
+                // (prevents `ротации -> нотации`, `фикшу -> фишку`, `превет -> ревет`!).
+                let min_cand_lp = match kind {
+                    EditKind::Vowel2 => -10.5,
+                    EditKind::PhoneticSub => -12.0,
+                    EditKind::Delete => -11.5,
+                    EditKind::Substitute | EditKind::Transpose => -12.5,
+                    EditKind::Insert => -12.8,
+                    _ => -18.0,
+                };
+                if cand_uni_lp < min_cand_lp {
+                    return;
+                }
+            }
+        }
+
+        // CRITICAL v2 FIX: apply `channel_prior` BEFORE checking the threshold!
+        let posterior_gain = (cand_score - typed_score) + timing_bonus + channel_prior;
+        let base_threshold = match kind {
+            EditKind::DoubleCollapse | EditKind::MultiCollapse => {
+                if timing_bonus >= 1.2 {
+                    cfg.min_gain_collapse_timed
+                } else {
+                    cfg.min_gain_collapse
+                }
+            }
+            EditKind::Transpose => cfg.min_gain_transpose,
+            EditKind::Delete => cfg.min_gain_delete,
+            EditKind::Substitute => cfg.min_gain_substitute,
+            EditKind::PhoneticSub => cfg.min_gain_phonetic,
+            EditKind::Insert => cfg.min_gain_insert,
+            EditKind::Vowel2 => cfg.min_gain_vowel2,
+        };
+        let threshold = if is_short && !matches!(kind, EditKind::DoubleCollapse | EditKind::MultiCollapse) {
+            base_threshold + 2.5
+        } else {
+            base_threshold
+        };
+
+        if posterior_gain < threshold {
+            return;
+        }
+        let replace = match best {
+            None => true,
+            Some(b) => posterior_gain > b.posterior_gain,
+        };
+        if replace {
+            let mut cb = [0 as char; MAX_WORD];
+            cb[..cand.len()].copy_from_slice(cand);
+            let mut rb = [0u8; 8];
+            let rl = removed.len().min(8);
+            rb[..rl].copy_from_slice(&removed[..rl]);
+            *best = Some(BestCand {
+                chars: cb,
+                len: cand.len(),
+                kind,
+                cand_score,
+                timing_bonus,
+                posterior_gain,
+                removed: rb,
+                removed_len: rl,
+            });
+        }
+    };
+
+    let mut tmp = [0 as char; MAX_WORD];
+
+    // ------------------------------------------------------------------
+    // 1. Single double-letter collapse (always active for chatter & doubles)
+    // ------------------------------------------------------------------
+    for i in 1..len {
+        if norm[i] == norm[i - 1] {
+            let gap = char_gaps_ms.get(i).copied().unwrap_or(999);
+            let bonus = timing.timing_bonus_nats(gap, cfg.chatter_suspect_ms);
+            tmp[..i].copy_from_slice(&norm[..i]);
+            tmp[i..(len - 1)].copy_from_slice(&norm[(i + 1)..len]);
+            let rem = [i as u8];
+            consider(&mut best, &tmp[..(len - 1)], EditKind::DoubleCollapse, bonus, 0.0, &rem);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 2. Multi-collapse (`прриветт`, `приветтт` with suspicious hardware gaps)
+    // ------------------------------------------------------------------
+    if suspect_len >= 2 {
+        let mut out_len = 0usize;
+        let mut bonus_sum = 0.0f32;
+        for i in 0..len {
+            let mut skip_i = false;
+            for s in 0..suspect_len {
+                if suspect_idx[s] as usize == i {
+                    bonus_sum += timing.timing_bonus_nats(suspect_gap[s], cfg.chatter_suspect_ms);
+                    skip_i = true;
+                    break;
+                }
+            }
+            if !skip_i {
+                tmp[out_len] = norm[i];
+                out_len += 1;
+            }
+        }
+        let avg_bonus = (bonus_sum / suspect_len as f32).min(6.0);
+        consider(&mut best, &tmp[..out_len], EditKind::MultiCollapse, avg_bonus, -0.15, &suspect_idx[..suspect_len]);
+    }
+
+    {
+        let mut i = 0;
+        while i < len {
+            let mut j = i + 1;
+            while j < len && norm[j] == norm[i] {
+                j += 1;
+            }
+            if j - i >= 3 {
+                let mut best_run_gap = 999u32;
+                let mut rem = [0u8; 8];
+                let mut rl = 0usize;
+                for k in (i + 1)..j {
+                    best_run_gap = best_run_gap.min(char_gaps_ms.get(k).copied().unwrap_or(999));
+                    if rl < rem.len() {
+                        rem[rl] = k as u8;
+                        rl += 1;
+                    }
+                }
+                if best_run_gap < cfg.chatter_suspect_ms {
+                    let bonus = timing.timing_bonus_nats(best_run_gap, cfg.chatter_suspect_ms);
+                    // Collapse run to 1 char (`приветтт` -> `привет`)
+                    let mut n1 = 0usize;
+                    tmp[..=i].copy_from_slice(&norm[..=i]);
+                    n1 += i + 1;
+                    tmp[n1..(n1 + (len - j))].copy_from_slice(&norm[j..len]);
+                    n1 += len - j;
+                    consider(&mut best, &tmp[..n1], EditKind::MultiCollapse, bonus, -0.1, &rem[..rl]);
+                    // Collapse run to 2 chars (`класссик` -> `классик`)
+                    let mut n2 = 0usize;
+                    tmp[..=(i + 1)].copy_from_slice(&norm[..=(i + 1)]);
+                    n2 += i + 2;
+                    tmp[n2..(n2 + (len - j))].copy_from_slice(&norm[j..len]);
+                    n2 += len - j;
+                    consider(&mut best, &tmp[..n2], EditKind::MultiCollapse, bonus, -0.1, &rem[1..rl]);
+                }
+            }
+            i = j;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 3..7. General typos (only if autocorrect on AND word is genuinely unknown)
+    // ------------------------------------------------------------------
+    if cfg.autocorrect_typos && !typed_known && len >= 3 && len <= 24 {
+        let alphabet = model.alphabet_for(script);
+
+        // 3. Adjacent transposition (`пирвет` -> `привет`, `првиет` -> `привет`, `teh` -> `the`)
+        tmp[..len].copy_from_slice(norm);
+        for i in 0..(len - 1) {
+            if norm[i] == norm[i + 1] {
+                continue;
+            }
+            tmp.swap(i, i + 1);
+            if model.lookup_word_logp(&tmp[..len], script).is_some() {
+                consider(&mut best, &tmp[..len], EditKind::Transpose, 0.0, -1.4, &[]);
+            }
+            tmp.swap(i, i + 1);
+        }
+
+        // 4. Single deletion (`привкет` -> `привет`); strong boundary penalty blocks `превет -> ревет`, `вайб -> вай`.
+        for i in 0..len {
+            if i > 0 && norm[i] == norm[i - 1] {
+                continue;
+            }
+            tmp[..i].copy_from_slice(&norm[..i]);
+            tmp[i..(len - 1)].copy_from_slice(&norm[(i + 1)..len]);
+            if model.lookup_word_logp(&tmp[..(len - 1)], script).is_some() {
+                let prior = if i == 0 || i == len - 1 { -6.5 } else { -3.0 };
+                consider(&mut best, &tmp[..(len - 1)], EditKind::Delete, 0.0, prior, &[]);
+            }
+        }
+
+        // 5. Adjacent-key substitution (`приыет` -> `привет`, `пртвет` -> `привет`, `ппивет` -> `привет`)
+        tmp[..len].copy_from_slice(norm);
+        let mut adj = [0 as char; 12];
+        for i in 0..len {
+            let n_adj = fill_adjacent_keys(norm[i], alphabet, &mut adj);
+            let orig_c = norm[i];
+            for &nb in &adj[..n_adj] {
+                tmp[i] = nb;
+                if model.lookup_word_logp(&tmp[..len], script).is_some() {
+                    let prior = if i == 0 { -3.4 } else { -2.4 };
+                    consider(&mut best, &tmp[..len], EditKind::Substitute, 0.0, prior, &[]);
+                }
+            }
+            tmp[i] = orig_c;
+        }
+
+        // 6. Phonetic / unstressed-vowel substitution (`превет` -> `привет`, `спасиба` -> `спасибо`, `ошыбка` -> `ошибка`)
+        tmp[..len].copy_from_slice(norm);
+        for i in 0..len {
+            let confs = phonetic_confusions(norm[i], script);
+            if confs.is_empty() {
+                continue;
+            }
+            let orig_c = norm[i];
+            for &alt in confs {
+                tmp[i] = alt;
+                if model.lookup_word_logp(&tmp[..len], script).is_some() {
+                    let prior = if i == 0 { -4.2 } else { -2.2 };
+                    consider(&mut best, &tmp[..len], EditKind::PhoneticSub, 0.0, prior, &[]);
+                }
+            }
+            tmp[i] = orig_c;
+        }
+
+        // 7. Single insertion (`првет` -> `привет`, `отуда` -> `оттуда`, `група` -> `группа`, `нормално` -> `нормально`)
+        if len + 1 <= MAX_WORD {
+            for i in 0..=len {
+                tmp[..i].copy_from_slice(&norm[..i]);
+                tmp[(i + 1)..(len + 1)].copy_from_slice(&norm[i..len]);
+                for &ch in alphabet {
+                    if i >= 2 && norm[i - 1] == ch && norm[i - 2] == ch {
+                        continue;
+                    }
+                    tmp[i] = ch;
+                    if model.lookup_word_logp(&tmp[..(len + 1)], script).is_some() {
+                        let is_dup = (i > 0 && norm[i - 1] == ch) || (i < len && norm[i] == ch);
+                        let prior = if is_dup {
+                            -0.6
+                        } else if i == 0 || i == len {
+                            -5.0
+                        } else {
+                            -2.6
+                        };
+                        consider(&mut best, &tmp[..(len + 1)], EditKind::Insert, 0.0, prior, &[]);
+                    }
+                }
+            }
+        }
+
+        // 8. Bounded 2-vowel reduction recovery (`харашо` -> `хорошо`, `малако` -> `молоко`, `карова` -> `корова`).
+        // Only triggers on words >= 5 chars and strictly caps vowel slots to avoid combinatorics.
+        if len >= 5 {
+            let mut v_pos = [0usize; 6];
+            let mut v_alt = [0 as char; 6];
+            let mut v_cnt = 0usize;
+            for i in 0..len {
+                if let Some(a) = vowel_alt(norm[i], script) {
+                    if v_cnt < 6 {
+                        v_pos[v_cnt] = i;
+                        v_alt[v_cnt] = a;
+                        v_cnt += 1;
+                    }
+                }
+            }
+            if v_cnt >= 2 {
+                tmp[..len].copy_from_slice(norm);
+                for a in 0..v_cnt {
+                    for b in (a + 1)..v_cnt {
+                        let pa = v_pos[a];
+                        let pb = v_pos[b];
+                        tmp[pa] = v_alt[a];
+                        tmp[pb] = v_alt[b];
+                        if model.lookup_word_logp(&tmp[..len], script).is_some() {
+                            consider(&mut best, &tmp[..len], EditKind::Vowel2, 0.0, -3.5, &[]);
+                        }
+                        tmp[pa] = norm[pa];
+                        tmp[pb] = norm[pb];
+                    }
+                }
+            }
+        }
+    }
+
+    let correction = best.map(|b| {
+        let fixed = preserve_yo_case(chars, &b.chars[..b.len], case);
+        let removed_indices = b.removed[..b.removed_len].iter().map(|&x| x as usize).collect();
+        Correction {
+            original: original.to_string(),
+            fixed,
+            kind: b.kind,
+            typed_score,
+            best_score: b.cand_score,
+            posterior_gain: b.posterior_gain,
+            timing_bonus: b.timing_bonus,
+            removed_indices,
+        }
+    });
+
+    AnalysisResult {
+        typed_score,
+        typed_known,
+        typed_has_uni,
+        typed_is_morph,
+        typed_char_lp,
+        correction,
+        skipped_reason: None,
+    }
+}
+
+fn has_long_run_without_chatter(norm: &[char], char_gaps_ms: &[u32], suspect_ms: u32) -> bool {
+    let mut i = 0;
+    while i < norm.len() {
+        let mut j = i + 1;
+        while j < norm.len() && norm[j] == norm[i] {
+            j += 1;
+        }
+        if j - i >= 3 {
+            let mut any_fast = false;
+            for k in (i + 1)..j {
+                if char_gaps_ms.get(k).copied().unwrap_or(999) < suspect_ms {
+                    any_fast = true;
+                    break;
+                }
+            }
+            if !any_fast {
+                return true;
+            }
+        }
+        i = j;
+    }
+    false
+}
+
+fn skip(reason: &'static str) -> AnalysisResult {
+    AnalysisResult {
+        typed_score: 0.0,
+        typed_known: false,
+        typed_has_uni: false,
+        typed_is_morph: false,
+        typed_char_lp: 0.0,
+        correction: None,
+        skipped_reason: Some(reason),
+    }
+}

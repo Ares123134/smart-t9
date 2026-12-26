@@ -1,0 +1,536 @@
+//! `smart-t9-cli` v2: trainer, analyzer, brutal adversarial benchmark, and console daemon runner.
+
+use smart_t9::adaptive::{KeyTimingTracker, UserProfile};
+use smart_t9::config::Config;
+use smart_t9::engine::analyze_word;
+use smart_t9::layout::{detect_script, normalize_char};
+use smart_t9::model::{
+    build_morph_bloom, ingest_freq_file, ingest_rank_file, ingest_text_file, train_model, LanguageModel, TrainOptions,
+};
+use smart_t9::win_hook;
+use std::collections::HashMap;
+use std::env;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
+
+    match cmd {
+        "train" => cmd_train(&args[2..]),
+        "check" => cmd_check(&args[2..]),
+        "repl" => cmd_repl(&args[2..]),
+        "test" => cmd_test(&args[2..]),
+        "bench" => cmd_bench(&args[2..]),
+        "run" => cmd_run(&args[2..]),
+        _ => print_help(),
+    }
+}
+
+fn print_help() {
+    println!(
+        "smart-t9-cli v2 commands:\n\
+         \n  train --out <model.bin> [--freq <file>]... [--rank <file> <max_rank> <scale>]... [--text <file>]... [--morph <file>]... [--min-ru N] [--min-en N] [--min-ng N] [--bloom-mb N]\
+         \n  check <word> [--gap-ms N] [--model <model.bin>]\
+         \n  repl [--model <model.bin>]\
+         \n  test [--model <model.bin>]\
+         \n  bench [--model <model.bin>]\
+         \n  run [--model <model.bin>]"
+    );
+}
+
+fn cmd_train(args: &[String]) {
+    let mut out = PathBuf::from("data/model.bin");
+    let mut freqs: Vec<PathBuf> = Vec::new();
+    let mut ranks: Vec<(PathBuf, usize, f64)> = Vec::new();
+    let mut texts: Vec<PathBuf> = Vec::new();
+    let mut morphs: Vec<PathBuf> = Vec::new();
+    let mut opts = TrainOptions::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => { out = PathBuf::from(&args[i + 1]); i += 2; }
+            "--freq" => { freqs.push(PathBuf::from(&args[i + 1])); i += 2; }
+            "--rank" => {
+                let p = PathBuf::from(&args[i + 1]);
+                let max_r = args[i + 2].parse().unwrap();
+                let scale = args[i + 3].parse().unwrap();
+                ranks.push((p, max_r, scale));
+                i += 4;
+            }
+            "--text" => { texts.push(PathBuf::from(&args[i + 1])); i += 2; }
+            "--morph" => { morphs.push(PathBuf::from(&args[i + 1])); i += 2; }
+            "--min-ru" => { opts.min_ru_word_count = args[i + 1].parse().unwrap(); i += 2; }
+            "--min-en" => { opts.min_en_word_count = args[i + 1].parse().unwrap(); i += 2; }
+            "--min-ng" => { opts.min_ngram_count = args[i + 1].parse().unwrap(); i += 2; }
+            "--min-docs" => { opts.min_ngram_docs = args[i + 1].parse().unwrap(); i += 2; }
+            "--bloom-mb" => {
+                let mb: usize = args[i + 1].parse().unwrap();
+                opts.bloom_bytes = mb * 1024 * 1024;
+                i += 2;
+            }
+            other => panic!("unknown train arg: {other}"),
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut counts: HashMap<Vec<char>, u64> = HashMap::new();
+    for f in &freqs {
+        let kept = ingest_freq_file(f, &mut counts, 1).expect("ingest freq failed");
+        println!("Ingested freq {}: {} lines", f.display(), kept);
+    }
+    for (r, max_r, scale) in &ranks {
+        let kept = ingest_rank_file(r, &mut counts, *max_r, *scale).expect("ingest rank failed");
+        println!("Ingested rank {} (top {}): {} words", r.display(), max_r, kept);
+    }
+    for t in &texts {
+        let toks = ingest_text_file(t, &mut counts).expect("ingest text failed");
+        println!("Ingested text {}: {} tokens", t.display(), toks);
+    }
+    let (bloom, morph_cnt) = build_morph_bloom(&morphs, opts.bloom_bytes).expect("build morph bloom failed");
+    println!(
+        "Unique raw tokens: {} | morph bloom words: {} ({:.2} MB) [elapsed {:.2}s]",
+        counts.len(),
+        morph_cnt,
+        bloom.len() as f64 / (1024.0 * 1024.0),
+        t0.elapsed().as_secs_f64()
+    );
+
+    let t1 = Instant::now();
+    let model = train_model(&counts, bloom, &opts);
+    model.save(&out).expect("save model failed");
+    let st = model.stats();
+    println!(
+        "Trained & saved {} in {:.2}s:\n  size: {:.2} MB\n  char_ngrams: {} / {} slots (load {:.1}%)\n  word_unigrams: {} / {} slots (load {:.1}%)\n  morph_bloom: {:.2} MB\n  alphabets: cyr={} lat={}",
+        out.display(),
+        t1.elapsed().as_secs_f64(),
+        st.file_bytes as f64 / (1024.0 * 1024.0),
+        st.char_entries,
+        st.char_slots,
+        st.char_entries as f64 * 100.0 / st.char_slots as f64,
+        st.word_entries,
+        st.word_slots,
+        st.word_entries as f64 * 100.0 / st.word_slots as f64,
+        st.bloom_bytes as f64 / (1024.0 * 1024.0),
+        st.cyr_alphabet_len,
+        st.lat_alphabet_len
+    );
+}
+
+fn find_model(args: &[String]) -> PathBuf {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--model" && i + 1 < args.len() {
+            return PathBuf::from(&args[i + 1]);
+        }
+        i += 1;
+    }
+    PathBuf::from("data/model.bin")
+}
+
+/// CLI never creates stray `config.ini` files in arbitrary working directories.
+fn load_env(model_path: &Path) -> (Config, LanguageModel, UserProfile, KeyTimingTracker) {
+    let cfg = Config::load_if_exists(Path::new("config.ini"));
+    let model = LanguageModel::load(model_path).expect("failed to load model.bin");
+    let user = UserProfile::new();
+    let timing = KeyTimingTracker::new(cfg.chatter_initial_ms, cfg.chatter_max_block_ms);
+    (cfg, model, user, timing)
+}
+
+fn make_gaps(word: &str, dup_gap_ms: u32) -> Vec<u32> {
+    let chars: Vec<char> = word.chars().collect();
+    let mut gaps = vec![160u32; chars.len()];
+    if !gaps.is_empty() {
+        gaps[0] = 999;
+    }
+    for i in 1..chars.len() {
+        if normalize_char(chars[i]) == normalize_char(chars[i - 1]) {
+            gaps[i] = dup_gap_ms;
+        }
+    }
+    gaps
+}
+
+fn cmd_check(args: &[String]) {
+    let word = args.first().expect("missing <word>");
+    let mut dup_gap = 160u32;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--gap-ms" {
+            dup_gap = args[i + 1].parse().unwrap();
+            i += 2;
+        } else if args[i] == "--model" {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let mp = find_model(args);
+    let (cfg, model, user, timing) = load_env(&mp);
+    let gaps = make_gaps(word, dup_gap);
+    let res = analyze_word(word, &gaps, &cfg, &model, &user, &timing);
+    let norm: Vec<char> = word.chars().map(normalize_char).collect();
+    let script = detect_script(&norm);
+    println!(
+        "Word: '{}' (gap={}ms, script={:?})\n  has_uni={} | morph={} | known={} | char_lp={:.2} | mix={:.2} | skip={:?}",
+        word, dup_gap, script, res.typed_has_uni, res.typed_is_morph, res.typed_known, res.typed_char_lp, res.typed_score, res.skipped_reason
+    );
+    if let Some(c) = res.correction {
+        println!(
+            "  => FIX '{}' ({:?}) | cand_score={:.2} | timing={:.2} | post_gain={:.2}",
+            c.fixed, c.kind, c.best_score, c.timing_bonus, c.posterior_gain
+        );
+    } else {
+        println!("  => KEEP '{}'", word);
+    }
+}
+
+fn cmd_repl(args: &[String]) {
+    let mp = find_model(args);
+    let (cfg, model, user, timing) = load_env(&mp);
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            break;
+        }
+        let (word, gap) = match line.split_once('@') {
+            Some((w, g)) => (w, g.parse::<u32>().unwrap_or(160)),
+            None => (line, 160),
+        };
+        let gaps = make_gaps(word, gap);
+        let res = analyze_word(word, &gaps, &cfg, &model, &user, &timing);
+        if let Some(c) = res.correction {
+            println!("  '{}' -> '{}' ({:?}, post={:.2}, t={:.2})", word, c.fixed, c.kind, c.posterior_gain, c.timing_bonus);
+        } else {
+            println!("  '{}' -> KEEP (uni={}, morph={}, score={:.2}, skip={:?})", word, res.typed_has_uni, res.typed_is_morph, res.typed_score, res.skipped_reason);
+        }
+        let _ = stdout.flush();
+    }
+}
+
+fn cmd_test(args: &[String]) {
+    let mp = find_model(args);
+    let t0 = Instant::now();
+    let (cfg, model, user, timing) = load_env(&mp);
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let cases: &[(&str, u32, &str, &str)] = &[
+        // 1. Key chatter & accidental double letters
+        ("приветт", 160, "привет", "manual_double_end"),
+        ("приветт", 65, "привет", "chatter_double_end"),
+        ("прривет", 55, "привет", "chatter_double_start"),
+        ("прриветт", 55, "привет", "chatter_multi_double"),
+        ("приветтт", 45, "привет", "chatter_triple_bounce"),
+        ("сделатть", 160, "сделать", "manual_double_mid"),
+        ("потомму", 160, "потому", "manual_double_mid"),
+        ("ххорошо", 160, "хорошо", "manual_double_start"),
+        ("Приветт", 160, "Привет", "titlecase_double"),
+        ("ПРИВЕТТ", 55, "ПРИВЕТ", "caps_chatter_fix"),
+        ("спасиибо", 60, "спасибо", "chatter_vowel_double"),
+        ("бууду", 55, "буду", "chatter_vowel_double"),
+        ("программуу", 60, "программу", "ru_chatter_end_vowel"),
+        ("работатьь", 55, "работать", "ru_chatter_softsign"),
+        ("скажжи", 60, "скажи", "ru_chatter_mid"),
+        ("ппочему", 55, "почему", "ru_chatter_start"),
+        ("пппочему", 45, "почему", "ru_chatter_triple_start"),
+        ("сделаюю", 160, "сделаю", "ru_manual_double_end"),
+        ("щасс", 160, "щас", "ru_short_double"),
+        ("корочче", 160, "короче", "ru_double_mid"),
+        ("программированние", 60, "программирование", "ru_long_chatter"),
+        ("helloo", 60, "hello", "en_chatter_double"),
+        ("thhis", 60, "this", "en_chatter_double"),
+        ("goingg", 160, "going", "en_manual_double"),
+        ("addresss", 55, "address", "en_chatter_triple_end"),
+        ("possiblle", 60, "possible", "en_chatter_mid"),
+        // 2. Intentional double letters (MUST KEEP even fast!)
+        ("оттуда", 70, "оттуда", "ru_intent_double_fast"),
+        ("класс", 70, "класс", "ru_intent_double_fast"),
+        ("КЛАСС", 70, "КЛАСС", "caps_intent_double_keep"),
+        ("группа", 70, "группа", "ru_intent_double_fast"),
+        ("эффект", 70, "эффект", "ru_intent_double_fast"),
+        ("аттестат", 70, "аттестат", "ru_intent_double_fast"),
+        ("ванна", 70, "ванна", "ru_intent_double_fast"),
+        ("масса", 70, "масса", "ru_intent_double_fast"),
+        ("русский", 70, "русский", "ru_intent_double_fast"),
+        ("длинный", 70, "длинный", "ru_intent_double_fast"),
+        ("осенний", 70, "осенний", "ru_intent_double_fast"),
+        ("ранний", 70, "ранний", "ru_intent_double_fast"),
+        ("комиссия", 70, "комиссия", "ru_intent_double_fast"),
+        ("программа", 70, "программа", "ru_intent_double_fast"),
+        ("миллион", 70, "миллион", "ru_intent_double_fast"),
+        ("аккаунт", 70, "аккаунт", "ru_intent_double_fast"),
+        ("процесс", 70, "процесс", "ru_intent_double_fast"),
+        ("оффлайн", 160, "оффлайн", "ru_loanword_offline"),
+        ("оффтоп", 160, "оффтоп", "ru_loanword_offtop"),
+        ("коллега", 70, "коллега", "ru_intent_double_fast"),
+        ("теннис", 70, "теннис", "ru_intent_double_fast"),
+        ("тонна", 70, "тонна", "ru_intent_double_fast"),
+        ("сумма", 70, "сумма", "ru_intent_double_fast"),
+        ("шоссе", 70, "шоссе", "ru_intent_double_fast"),
+        ("касса", 70, "касса", "ru_intent_double_fast"),
+        ("трасса", 70, "трасса", "ru_intent_double_fast"),
+        ("пресс", 70, "пресс", "ru_intent_double_fast"),
+        ("босс", 70, "босс", "ru_intent_double_fast"),
+        ("ссора", 70, "ссора", "ru_intent_double_fast"),
+        ("вожжи", 70, "вожжи", "ru_intent_double_fast"),
+        ("дрожжи", 70, "дрожжи", "ru_intent_double_fast"),
+        ("поддерживаю", 70, "поддерживаю", "ru_intent_double_fast"),
+        ("отточить", 70, "отточить", "ru_intent_double_fast"),
+        ("бессмысленно", 70, "бессмысленно", "ru_intent_double_fast"),
+        ("искусство", 70, "искусство", "ru_intent_double_fast"),
+        ("расстаться", 70, "расстаться", "ru_intent_double_fast"),
+        ("грамм", 70, "грамм", "ru_intent_double_fast"),
+        ("hello", 70, "hello", "en_intent_double_fast"),
+        ("letter", 70, "letter", "en_intent_double_fast"),
+        ("success", 70, "success", "en_intent_double_fast"),
+        ("address", 70, "address", "en_intent_double_fast"),
+        ("committee", 70, "committee", "en_intent_double_fast"),
+        ("different", 70, "different", "en_intent_double_fast"),
+        ("possible", 70, "possible", "en_intent_double_fast"),
+        ("better", 70, "better", "en_intent_double_fast"),
+        ("running", 70, "running", "en_intent_double_fast"),
+        ("stopping", 70, "stopping", "en_intent_double_fast"),
+        // 3. Expressive elongations (normal gaps => KEEP!)
+        ("даааа", 140, "даааа", "elongation_keep"),
+        ("привееет", 140, "привееет", "elongation_keep"),
+        ("блииин", 140, "блииин", "elongation_keep"),
+        // 4. Transpositions, missing/extra, adjacent-key, missing doubles
+        ("пирвет", 160, "привет", "ru_transpose"),
+        ("првиет", 160, "привет", "ru_transpose"),
+        ("потоум", 160, "потому", "ru_transpose"),
+        ("пртвет", 160, "привет", "ru_adjacent_sub"),
+        ("приыет", 160, "привет", "ru_adjacent_sub"),
+        ("ппивет", 160, "привет", "ru_adjacent_sub"),
+        ("привеи", 160, "привет", "ru_adjacent_sub"),
+        ("хлрошо", 160, "хорошо", "ru_adjacent_sub"),
+        ("првет", 160, "привет", "ru_insert"),
+        ("нормално", 160, "нормально", "ru_insert"),
+        ("привкет", 160, "привет", "ru_delete"),
+        ("отуда", 160, "оттуда", "ru_missing_double"),
+        ("група", 160, "группа", "ru_missing_double"),
+        ("эфект", 160, "эффект", "ru_missing_double"),
+        ("атестат", 160, "аттестат", "ru_missing_double"),
+        ("teh", 160, "the", "en_short_common_transpose"),
+        ("becuase", 160, "because", "en_transpose"),
+        // 5. Phonetic / vowel typos (NEW in v2!)
+        ("превет", 160, "привет", "ru_phonetic_e_i"),
+        ("спасиба", 160, "спасибо", "ru_phonetic_a_o"),
+        ("пажалуйста", 160, "пожалуйста", "ru_phonetic_a_o"),
+        ("канечно", 160, "конечно", "ru_phonetic_a_o"),
+        ("понемаю", 160, "понимаю", "ru_phonetic_e_i"),
+        ("ошыбка", 160, "ошибка", "ru_phonetic_y_i"),
+        ("помошник", 160, "помощник", "ru_phonetic_sh_sch"),
+        ("харашо", 160, "хорошо", "ru_vowel2"),
+        ("малако", 160, "молоко", "ru_vowel2"),
+        ("карова", 160, "корова", "ru_vowel2"),
+        // 6. Modern slang, profanity, dev terms (ALL Pass-1 false positives MUST PASS!)
+        ("вайб", 160, "вайб", "v1_fp_vaib"),
+        ("спс", 160, "спс", "v1_fp_sps"),
+        ("кста", 160, "кста", "v1_fp_ksta"),
+        ("чот", 160, "чот", "v1_fp_chot"),
+        ("акк", 160, "акк", "v1_fp_akk"),
+        ("прод", 160, "прод", "v1_fp_prod"),
+        ("нехуй", 160, "нехуй", "v1_fp_nehuy"),
+        ("фикшу", 160, "фикшу", "v1_fp_fikshu"),
+        ("ротации", 160, "ротации", "v1_fp_rotacii"),
+        ("ахуенно", 160, "ахуенно", "slang_keep"),
+        ("пиздато", 160, "пиздато", "slang_keep"),
+        ("похуй", 160, "похуй", "slang_keep"),
+        ("заебись", 160, "заебись", "slang_keep"),
+        ("хуйня", 160, "хуйня", "slang_keep"),
+        ("кринж", 160, "кринж", "slang_keep"),
+        ("норм", 160, "норм", "slang_keep"),
+        ("компилит", 160, "компилит", "dev_keep"),
+        ("дебажить", 160, "дебажить", "dev_keep"),
+        ("забилдил", 160, "забилдил", "dev_keep"),
+        ("отрефакторить", 160, "отрефакторить", "dev_keep"),
+        ("запушил", 160, "запушил", "dev_keep"),
+        ("смержил", 160, "смержил", "dev_keep"),
+        ("миксин", 160, "миксин", "dev_keep"),
+        ("десинк", 160, "десинк", "dev_keep"),
+        ("сетбек", 160, "сетбек", "dev_keep"),
+        ("киллаура", 160, "киллаура", "dev_keep"),
+        ("коллбэк", 160, "коллбэк", "dev_double_keep"),
+        ("роллбек", 160, "роллбек", "dev_double_keep"),
+        ("фуллстек", 160, "фуллстек", "dev_double_keep"),
+        ("фаерволл", 160, "фаерволл", "dev_double_keep"),
+        ("дедлайн", 160, "дедлайн", "dev_keep"),
+        ("батлпасс", 160, "батлпасс", "dev_double_keep"),
+        ("нравится", 160, "нравится", "tsya_keep"),
+        ("нравиться", 160, "нравиться", "tsya_inf_keep"),
+        ("refactoring", 160, "refactoring", "en_dev_keep"),
+        ("middleware", 160, "middleware", "en_dev_keep"),
+        ("deserialize", 160, "deserialize", "en_dev_keep"),
+        ("eternix", 160, "eternix", "en_brand_keep"),
+        // 7. Guards & 'ё'
+        ("heloо", 55, "heloо", "mixed_script_guard"),
+        ("user_name", 160, "user_name", "code_token_keep"),
+        ("HTTP", 160, "HTTP", "acronym_keep"),
+        ("TODO", 160, "TODO", "acronym_keep"),
+        ("myFunc", 160, "myFunc", "camelcase_keep"),
+        ("v123", 160, "v123", "digits_keep"),
+        ("config.ini", 160, "config.ini", "filename_keep"),
+        ("https://x", 160, "https://x", "url_keep"),
+        ("ещё", 160, "ещё", "yo_keep"),
+        ("всё", 160, "всё", "yo_keep"),
+    ];
+
+    let mut pass = 0usize;
+    let mut fail = 0usize;
+    for &(input, gap, expected, label) in cases {
+        let gaps = make_gaps(input, gap);
+        let res = analyze_word(input, &gaps, &cfg, &model, &user, &timing);
+        let got = res
+            .correction
+            .as_ref()
+            .map(|c| c.fixed.as_str())
+            .unwrap_or(input);
+        if got == expected {
+            pass += 1;
+        } else {
+            fail += 1;
+            println!(
+                "FAIL [{label}] '{input}' (gap={gap}ms) -> got='{got}' expected='{expected}' | uni={} morph={} score={:.2} skip={:?} corr={:?}",
+                res.typed_has_uni,
+                res.typed_is_morph,
+                res.typed_score,
+                res.skipped_reason,
+                res.correction.as_ref().map(|c| (c.kind, c.posterior_gain, c.best_score, c.timing_bonus))
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Stateful & Hardware Timing Verification Tests
+    // ------------------------------------------------------------------
+
+    // A. Split UserProfile isolation: pushing 20,000 normal words must NEVER evict undo_protect!
+    let mut up = UserProfile::new();
+    let protected: Vec<char> = "приветт".chars().collect();
+    up.record_undo_protect(&protected);
+    for idx in 0..20_000u32 {
+        let w: Vec<char> = format!("slangword{}", idx).chars().collect();
+        up.record_unknown_accept(&w);
+    }
+    assert!(up.is_undo_protected(&protected), "undo_protect MUST survive 20k accept inserts");
+    let after_u = analyze_word("приветт", &make_gaps("приветт", 160), &cfg, &model, &up, &timing);
+    assert!(after_u.correction.is_none());
+
+    // B. Healthy switch over 1 month (2 stray 42ms taps among 500 normal taps) MUST NOT raise threshold!
+    let kt_healthy = KeyTimingTracker::new(26, 52);
+    let mut t = 1_000u32;
+    for i in 0..500u32 {
+        kt_healthy.on_keydown(b'E', t, true);
+        kt_healthy.on_keyup(b'E', t + 50);
+        t = t.wrapping_add(50);
+        let gap = if i == 10 || i == 300 { 42 } else { 140 };
+        t = t.wrapping_add(gap);
+    }
+    kt_healthy.on_keydown(b'E', t, true);
+    kt_healthy.on_keyup(b'E', t + 50);
+    assert!(!kt_healthy.on_keydown(b'E', t + 50 + 38, true).block, "healthy key E must NOT adapt up from 2 stray taps");
+
+    // C. kb.time u32::MAX wraparound test (49.7 day overflow: MAX-5 -> MAX -> 0 -> 10 == 16ms)
+    let kt_wrap = KeyTimingTracker::new(26, 52);
+    kt_wrap.on_keydown(b'K', u32::MAX - 20, true);
+    kt_wrap.on_keyup(b'K', u32::MAX - 5);
+    let wrapped_bounce = kt_wrap.on_keydown(b'K', 10, true);
+    assert!(wrapped_bounce.block && wrapped_bounce.gap_ms == Some(16), "wraparound bounce failed: {:?}", wrapped_bounce);
+
+    // D. Dying switch bimodal adaptation + false-block backoff + healthy key isolation + persistence roundtrip
+    let kt = KeyTimingTracker::new(26, 52);
+    let d0 = kt.on_keydown(b'T', 100, true);
+    assert!(!d0.block && !d0.is_repeat);
+    let dr = kt.on_keydown(b'T', 105, true);
+    assert!(!dr.block && dr.is_repeat);
+    kt.on_keyup(b'T', 180);
+    assert!(kt.on_keydown(b'T', 194, true).block);
+    kt.on_keyup(b'T', 200);
+
+    let mut ts = 500u32;
+    for _ in 0..6 {
+        kt.on_keydown(b'T', ts, true);
+        kt.on_keyup(b'T', ts + 50);
+        kt.on_keydown(b'O', ts + 90, true);
+        kt.on_keyup(b'O', ts + 140);
+        let tp = ts + 180;
+        kt.on_keydown(b'T', tp, true);
+        kt.on_keyup(b'T', tp + 50);
+        let bt = tp + 50 + 36;
+        let _ = kt.on_keydown(b'T', bt, true);
+        kt.on_keyup(b'T', bt + 10);
+        ts = bt + 300;
+    }
+    kt.on_keydown(b'T', ts, true);
+    kt.on_keyup(b'T', ts + 50);
+    let check_bt = ts + 50 + 36;
+    assert!(kt.on_keydown(b'T', check_bt, true).block, "dying switch T must adapt up to block 36ms");
+    kt.on_keyup(b'T', check_bt + 10);
+
+    let before_ms = kt.key_snapshot_sorted().into_iter().find(|k| k.vk == b'T').unwrap().block_ms;
+    kt.on_keydown(b'T', check_bt + 220, true);
+    kt.on_keyup(b'T', check_bt + 270);
+    let after_ms = kt.key_snapshot_sorted().into_iter().find(|k| k.vk == b'T').unwrap().block_ms;
+    assert!(after_ms < before_ms, "backoff must lower threshold ({before_ms} -> {after_ms})");
+
+    // Persistence roundtrip check (temp file in %TEMP%)
+    let tmp_keys = env::temp_dir().join("smart_t9_test_keys.bin");
+    let snap = kt.snapshot_bytes().expect("dirty key state should snapshot");
+    smart_t9::adaptive::write_bytes_atomic(&tmp_keys, &snap).unwrap();
+    let kt_reloaded = KeyTimingTracker::new(26, 52);
+    kt_reloaded.load_state(&tmp_keys);
+    let _ = std::fs::remove_file(&tmp_keys);
+    let reloaded_ms = kt_reloaded.key_snapshot_sorted().into_iter().find(|k| k.vk == b'T').unwrap().block_ms;
+    assert_eq!(reloaded_ms, after_ms, "reloaded threshold must match saved");
+
+    println!(
+        "\nResult: {}/{} passed ({} failed) | load={:.1}ms | RAM={:.2} MB | undo-iso=OK | healthy-aging=OK | wrap=OK | chatter-adapt={}->{}ms | persist=OK",
+        pass,
+        cases.len(),
+        fail,
+        load_ms,
+        win_hook::current_working_set_mb(),
+        before_ms,
+        after_ms
+    );
+}
+
+fn cmd_bench(args: &[String]) {
+    let mp = find_model(args);
+    let t0 = Instant::now();
+    let (cfg, model, user, timing) = load_env(&mp);
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let words = ["приветт", "оттуда", "пирвет", "превет", "спасиба", "харашо", "вайб", "ротации", "класс", "hello", "becuase", "првет"];
+    let iters = 300;
+    let tb = Instant::now();
+    for _ in 0..iters {
+        for &w in &words {
+            let g = make_gaps(w, 65);
+            let _ = std::hint::black_box(analyze_word(w, &g, &cfg, &model, &user, &timing));
+        }
+    }
+    let total_calls = (iters * words.len()) as f64;
+    let avg_us = tb.elapsed().as_secs_f64() * 1_000_000.0 / total_calls;
+    println!(
+        "Load: {:.1} ms | Avg analyze_word: {:.2} µs ({} calls) | Working Set RAM: {:.2} MB",
+        load_ms,
+        avg_us,
+        total_calls as usize,
+        win_hook::current_working_set_mb()
+    );
+}
+
+fn cmd_run(args: &[String]) {
+    let mp = find_model(args);
+    let base = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    if let Err(e) = win_hook::run_daemon(base, mp, true) {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+}

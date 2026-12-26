@@ -1,0 +1,17 @@
+# Build & release artifacts
+/target/
+/dist/
+/*.exe
+/*.tmp
+
+# Raw training corpora (~70 MB, downloaded separately to retrain)
+/data/raw/
+
+# Personal runtime state (never commit)
+/config.ini
+/keys_state.bin
+/user_state.bin
+/*.ini.tmp
+
+# Source artwork intermediate
+/assets/icon_orig.jpg

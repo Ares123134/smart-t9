@@ -1,0 +1,1198 @@
+//! Windows low-level keyboard hook (v2):
+//! - Uses kernel event timestamp `kb.time` (immune to hook thread stalls).
+//! - Marks all synthetic `SendInput` events with `OUR_EXTRA_INFO` magic and dispatches
+//!   compact replacements synchronously inside the suppressed delimiter hook (eliminating
+//!   the v1 cross-thread race where the next physical letter overtook `Backspace`s).
+//! - ZERO `fsync`/disk I/O under hook locks (saver thread writes snapshots off-hook!).
+//! - Disables `UndoRecord` on `Enter` (prevents Telegram/Discord double-send bug).
+//! - Auto-bypasses fullscreen games via `SHQueryUserNotificationState`.
+//! - `WH_MOUSE_LL` is OFF by default (zero 8000 Hz gaming mouse stutter); uses lightweight
+//!   `GetAsyncKeyState(VK_LBUTTON/VK_RBUTTON)` transition bit instead.
+//! - Persists both `user_state.bin` (`ST9U` v2), `keys_state.bin` (`ST9K` v1), and tray
+//!   toggles in `config.ini` atomically off-hook.
+
+use crate::adaptive::{write_bytes_atomic, KeyTimingTracker, UserProfile};
+use crate::config::Config;
+use crate::engine::{analyze_word, EditKind};
+use crate::install;
+use crate::layout::{detect_script, normalize_char, Script};
+use crate::model::LanguageModel;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, SendInput, ToUnicodeEx, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_INSERT, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows_sys::Win32::UI::Shell::{
+    SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK, HICON, ICONINFO, IMAGE_ICON,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+};
+
+const WM_TRAY: u32 = WM_APP + 1;
+const ID_STATUS: usize = 1001;
+const ID_TOGGLE_ENABLED: usize = 1002;
+const ID_TOGGLE_TYPOS: usize = 1003;
+const ID_TOGGLE_HARD_BLOCK: usize = 1004;
+const ID_SHOW_STATS: usize = 1005;
+const ID_OPEN_CONFIG: usize = 1006;
+const ID_RELOAD_CONFIG: usize = 1007;
+const ID_OPEN_DIR: usize = 1008;
+const ID_TOGGLE_AUTOSTART: usize = 1010;
+const ID_UNINSTALL: usize = 1011;
+const ID_EXIT: usize = 1009;
+
+const OUR_EXTRA_INFO: usize = 0x5354_3956_324D_4147; // "ST9V2MAG"
+
+#[derive(Clone)]
+enum Delim {
+    Space,
+    Return,
+    Char(char),
+}
+
+enum SaverMsg {
+    FlushNow,
+    SaveConfig(String),
+    Stop,
+}
+
+struct LiveWord {
+    chars: Vec<char>,
+    vks: Vec<u8>,
+    gaps_ms: Vec<u32>,
+    dirty: bool,
+    last_hwnd: isize,
+    last_fix: Option<UndoRecord>,
+}
+
+struct UndoRecord {
+    original: String,
+    fixed: String,
+    delim: Delim,
+    hwnd: isize,
+    removed_vks_gaps: Vec<(u8, u32)>,
+}
+
+impl LiveWord {
+    fn new() -> Self {
+        Self {
+            chars: Vec::with_capacity(40),
+            vks: Vec::with_capacity(40),
+            gaps_ms: Vec::with_capacity(40),
+            dirty: false,
+            last_hwnd: 0,
+            last_fix: None,
+        }
+    }
+
+    fn clear_word(&mut self) {
+        self.chars.clear();
+        self.vks.clear();
+        self.gaps_ms.clear();
+        self.dirty = false;
+    }
+
+    fn clear_all(&mut self) {
+        self.clear_word();
+        self.last_fix = None;
+    }
+}
+
+struct HwndCache {
+    hwnd: isize,
+    excluded: bool,
+}
+
+struct AppState {
+    base_dir: PathBuf,
+    config_path: PathBuf,
+    user_path: PathBuf,
+    keys_path: PathBuf,
+    model: Arc<LanguageModel>,
+    config: Mutex<Config>,
+    timing: KeyTimingTracker,
+    user: Mutex<UserProfile>,
+    word: Mutex<LiveWord>,
+    hwnd_cache: Mutex<HwndCache>,
+    saver_tx: mpsc::Sender<SaverMsg>,
+
+    enabled: AtomicBool,
+    autocorrect: AtomicBool,
+    hard_block: AtomicBool,
+    fullscreen_bypass: AtomicBool,
+    debug_log: AtomicBool,
+    running: AtomicBool,
+
+    /// Cached fullscreen game state refreshed every ~2s on saver thread (0 syscall in hook!).
+    is_fullscreen: AtomicBool,
+    last_tip_hash: AtomicU32,
+
+    total_typos_fixed: AtomicU64,
+    total_chatter_collapses: AtomicU64,
+    total_undos_live: AtomicU64,
+    tray_hwnd: AtomicIsize,
+    hotkey_down: AtomicBool,
+}
+
+static APP: OnceLock<Arc<AppState>> = OnceLock::new();
+static KB_HOOK: AtomicIsize = AtomicIsize::new(0);
+static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+
+pub fn current_working_set_mb() -> f64 {
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            return pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
+        }
+    }
+    0.0
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn query_is_fullscreen() -> bool {
+    unsafe {
+        let mut state: i32 = 0;
+        if SHQueryUserNotificationState(&mut state) == 0 {
+            return state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY;
+        }
+    }
+    false
+}
+
+fn query_exe_name_lower(hwnd: HWND) -> Option<String> {
+    if hwnd.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(proc_handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = full.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
+        Some(name)
+    }
+}
+
+fn is_hwnd_excluded(app: &AppState, hwnd: HWND) -> bool {
+    if app.fullscreen_bypass.load(Ordering::Relaxed) && app.is_fullscreen.load(Ordering::Relaxed) {
+        return true;
+    }
+    let hval = hwnd as isize;
+    if hval == 0 {
+        return true;
+    }
+    if let Ok(cache) = app.hwnd_cache.lock() {
+        if cache.hwnd == hval {
+            return cache.excluded;
+        }
+    }
+    let exe = query_exe_name_lower(hwnd);
+    let excluded = match (&exe, app.config.lock()) {
+        (Some(name), Ok(cfg)) => cfg.is_excluded_exe(name),
+        _ => false,
+    };
+    if let Ok(mut cache) = app.hwnd_cache.lock() {
+        cache.hwnd = hval;
+        cache.excluded = excluded;
+    }
+    excluded
+}
+
+#[inline]
+fn key_down(vk: u16) -> bool {
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+#[inline]
+fn mouse_clicked_since_last() -> bool {
+    unsafe {
+        let l = GetAsyncKeyState(VK_LBUTTON as i32) as u16;
+        let r = GetAsyncKeyState(VK_RBUTTON as i32) as u16;
+        (l & 1) != 0 || (r & 1) != 0
+    }
+}
+
+fn translate_vk(vk: u32, scan: u32, hwnd: HWND) -> Option<char> {
+    unsafe {
+        let mut state = [0u8; 256];
+        if key_down(VK_SHIFT) {
+            state[VK_SHIFT as usize] = 0x80;
+        }
+        if key_down(VK_CONTROL) || key_down(VK_LCONTROL) || key_down(VK_RCONTROL) {
+            state[VK_CONTROL as usize] = 0x80;
+        }
+        if key_down(VK_MENU) || key_down(VK_LMENU) || key_down(VK_RMENU) {
+            state[VK_MENU as usize] = 0x80;
+        }
+        if (GetKeyState(VK_CAPITAL as i32) & 1) != 0 {
+            state[VK_CAPITAL as usize] = 0x01;
+        }
+        let tid = GetWindowThreadProcessId(hwnd, null_mut());
+        let hkl = GetKeyboardLayout(tid);
+        let mut out = [0u16; 4];
+        let n = ToUnicodeEx(vk, scan, state.as_ptr(), out.as_mut_ptr(), out.len() as i32, 4, hkl);
+        if n == 1 {
+            return char::from_u32(out[0] as u32);
+        }
+        None
+    }
+}
+
+#[inline]
+fn is_never_block_vk(vk: u8) -> bool {
+    matches!(
+        vk as u16,
+        VK_BACK
+            | VK_DELETE
+            | VK_RETURN
+            | VK_TAB
+            | VK_ESCAPE
+            | VK_INSERT
+            | VK_LEFT
+            | VK_RIGHT
+            | VK_UP
+            | VK_DOWN
+            | VK_HOME
+            | VK_END
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_SHIFT
+            | VK_CONTROL
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+            | VK_CAPITAL
+            | 0xA0..=0xA5
+            | 0x70..=0x87
+    )
+}
+
+#[inline]
+fn make_vk_input(vk: u16, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: OUR_EXTRA_INFO,
+            },
+        },
+    }
+}
+
+#[inline]
+fn make_unicode_input(code_unit: u16, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: 0,
+                wScan: code_unit,
+                dwFlags: KEYEVENTF_UNICODE | if key_up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: OUR_EXTRA_INFO,
+            },
+        },
+    }
+}
+
+/// Synchronous atomic `SendInput` batch tagged with `OUR_EXTRA_INFO` so injected keys
+/// are ordered strictly ahead of the next physical keystroke (fixes v1 race condition!).
+fn send_replace_sync(backspaces: usize, text: &str, delim: &Delim) {
+    let mut inputs: Vec<INPUT> = Vec::with_capacity((backspaces + text.len() + 2) * 2);
+    for _ in 0..backspaces {
+        inputs.push(make_vk_input(VK_BACK, false));
+        inputs.push(make_vk_input(VK_BACK, true));
+    }
+    for u in text.encode_utf16() {
+        inputs.push(make_unicode_input(u, false));
+        inputs.push(make_unicode_input(u, true));
+    }
+    match delim {
+        Delim::Space => {
+            inputs.push(make_vk_input(VK_SPACE, false));
+            inputs.push(make_vk_input(VK_SPACE, true));
+        }
+        Delim::Return => {
+            inputs.push(make_vk_input(VK_RETURN, false));
+            inputs.push(make_vk_input(VK_RETURN, true));
+        }
+        Delim::Char(ch) => {
+            let mut buf = [0u16; 2];
+            for u in ch.encode_utf16(&mut buf).iter().copied() {
+                inputs.push(make_unicode_input(u, false));
+                inputs.push(make_unicode_input(u, true));
+            }
+        }
+    }
+    if !inputs.is_empty() {
+        unsafe {
+            SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim) -> bool {
+    let hval = hwnd as isize;
+    let (original, vks, gaps, dirty) = {
+        let Ok(mut w) = app.word.lock() else { return false };
+        if w.last_hwnd != hval || w.chars.is_empty() {
+            w.clear_word();
+            w.last_hwnd = hval;
+            return false;
+        }
+        let orig: String = w.chars.iter().collect();
+        let vks = w.vks.clone();
+        let gaps = w.gaps_ms.clone();
+        let dirty = w.dirty;
+        w.clear_word();
+        (orig, vks, gaps, dirty)
+    };
+
+    if dirty {
+        return false;
+    }
+
+    // For `.` after Latin words, skip so filenames/domains (`config.ini`, `example.com`) stay intact.
+    if matches!(delim, Delim::Char('.')) && original.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+
+    let cfg_snapshot = match app.config.lock() {
+        Ok(c) => c.clone(),
+        Err(_) => return false,
+    };
+
+    let result = {
+        let Ok(user) = app.user.lock() else { return false };
+        analyze_word(&original, &gaps, &cfg_snapshot, &app.model, &user, &app.timing)
+    };
+
+    if let Some(corr) = result.correction {
+        let is_collapse = matches!(corr.kind, EditKind::DoubleCollapse | EditKind::MultiCollapse);
+        if is_collapse {
+            app.total_chatter_collapses.fetch_add(1, Ordering::Relaxed);
+        } else {
+            app.total_typos_fixed.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut removed_vks_gaps = Vec::new();
+        for &idx in &corr.removed_indices {
+            if let (Some(&vk), Some(&g)) = (vks.get(idx), gaps.get(idx)) {
+                app.timing.report_confirmed_double_typo(vk, g);
+                removed_vks_gaps.push((vk, g));
+            }
+        }
+
+        if app.debug_log.load(Ordering::Relaxed) {
+            eprintln!(
+                "[smart-t9] FIX '{}' -> '{}' ({:?}, post={:.2}, timing={:.2})",
+                corr.original, corr.fixed, corr.kind, corr.posterior_gain, corr.timing_bonus
+            );
+        }
+
+        let bs = corr.original.chars().count();
+        let fixed_text = corr.fixed.clone();
+
+        // CRITICAL v2 FIX: NEVER record Undo on Enter (in chat apps the message is already sent!).
+        if cfg_snapshot.undo_enabled && !matches!(delim, Delim::Return) {
+            if let Ok(mut w) = app.word.lock() {
+                w.last_fix = Some(UndoRecord {
+                    original: corr.original,
+                    fixed: corr.fixed,
+                    delim: delim.clone(),
+                    hwnd: hval,
+                    removed_vks_gaps,
+                });
+            }
+        } else if let Ok(mut w) = app.word.lock() {
+            w.last_fix = None;
+        }
+
+        send_replace_sync(bs, &fixed_text, &delim);
+        return true;
+    }
+
+    // Only learn UNKNOWN words into `accept_slots`, and only when autocorrect is actually ON
+    // (prevents polluting the table with `привет`/`что` or whitelisting typos in chatter-only mode!).
+    if cfg_snapshot.autocorrect_typos && !result.typed_known && original.chars().count() >= 2 {
+        let mut norm = [0 as char; 40];
+        let mut n = 0usize;
+        for c in original.chars() {
+            if n < 40 {
+                norm[n] = normalize_char(c);
+                n += 1;
+            }
+        }
+        if detect_script(&norm[..n]) != Script::Other {
+            if let Ok(mut user) = app.user.lock() {
+                user.record_unknown_accept(&norm[..n]);
+            }
+        }
+    }
+
+    if app.debug_log.load(Ordering::Relaxed) {
+        if let Some(reason) = result.skipped_reason {
+            eprintln!("[smart-t9] SKIP '{}' ({})", original, reason);
+        }
+    }
+    false
+}
+
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code < 0 {
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+    let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+    if kb.dwExtraInfo == OUR_EXTRA_INFO || (kb.flags & LLKHF_INJECTED) != 0 {
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+    let Some(app) = APP.get() else {
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    };
+
+    let msg = wparam as u32;
+    let vk_u32 = kb.vkCode;
+    let vk = (vk_u32 & 0xFF) as u8;
+    let ev_time_ms = kb.time; // kernel event timestamp (immune to hook thread stalls!)
+
+    let is_down_msg = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_up_msg = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+    // Global pause hotkey: Ctrl+Alt+P
+    if is_down_msg && vk == b'P' && key_down(VK_CONTROL) && key_down(VK_MENU) {
+        if !app.hotkey_down.swap(true, Ordering::Relaxed) {
+            toggle_enabled(app);
+        }
+        return 1;
+    }
+    if is_up_msg && vk == b'P' {
+        app.hotkey_down.store(false, Ordering::Relaxed);
+    }
+
+    if is_up_msg {
+        app.timing.on_keyup(vk, ev_time_ms);
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+    if !is_down_msg {
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+
+    if !app.enabled.load(Ordering::Relaxed) {
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+
+    let hwnd = GetForegroundWindow();
+    if is_hwnd_excluded(app, hwnd) {
+        if let Ok(mut w) = app.word.lock() {
+            w.clear_all();
+        }
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+
+    // Track focus change & clear stuck `is_down` flags across app switches.
+    let hval = hwnd as isize;
+    let clicked = MOUSE_HOOK.load(Ordering::Relaxed) == 0 && mouse_clicked_since_last();
+    let mut focus_changed = false;
+    if let Ok(mut w) = app.word.lock() {
+        if w.last_hwnd != hval {
+            w.clear_all();
+            w.last_hwnd = hval;
+            focus_changed = true;
+        } else if clicked {
+            w.clear_all();
+        }
+    }
+    if focus_changed {
+        app.timing.clear_down_states();
+    }
+
+    let ctrl = key_down(VK_CONTROL) || key_down(VK_LCONTROL) || key_down(VK_RCONTROL);
+    let alt = key_down(VK_MENU) || key_down(VK_LMENU) || key_down(VK_RMENU);
+    let win = key_down(VK_LWIN) || key_down(VK_RWIN);
+    if ctrl || alt || win || (vk as u16 == VK_INSERT && key_down(VK_SHIFT)) {
+        if let Ok(mut w) = app.word.lock() {
+            w.clear_all();
+        }
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+
+    if matches!(
+        vk as u16,
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_TAB | VK_ESCAPE | VK_DELETE
+    ) {
+        if let Ok(mut w) = app.word.lock() {
+            w.clear_all();
+        }
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+
+    if vk as u16 == VK_BACK {
+        app.timing.on_backspace(ev_time_ms);
+        let undo_opt = {
+            let Ok(mut w) = app.word.lock() else {
+                return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+            };
+            if w.chars.is_empty() && w.last_fix.is_some() {
+                let u = w.last_fix.take();
+                if u.as_ref().is_some_and(|rec| rec.hwnd == hval) { u } else { None }
+            } else {
+                w.last_fix = None;
+                w.chars.pop();
+                w.vks.pop();
+                w.gaps_ms.pop();
+                None
+            }
+        };
+        if let Some(u) = undo_opt {
+            app.total_undos_live.fetch_add(1, Ordering::Relaxed);
+            for (rvk, rgap) in &u.removed_vks_gaps {
+                app.timing.report_undo_on_key(*rvk, *rgap);
+            }
+            let norm: Vec<char> = u.original.chars().map(normalize_char).collect();
+            if let Ok(mut user) = app.user.lock() {
+                user.record_undo_protect(&norm);
+            }
+            if app.debug_log.load(Ordering::Relaxed) {
+                eprintln!("[smart-t9] UNDO '{}' -> '{}' (protected)", u.fixed, u.original);
+            }
+            let bs = u.fixed.chars().count() + 1;
+            send_replace_sync(bs, &u.original, &u.delim);
+            return 1;
+        }
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+
+    let space_allowed = app.config.lock().map(|c| c.chatter_block_space).unwrap_or(false);
+    let allow_block = app.hard_block.load(Ordering::Relaxed)
+        && !is_never_block_vk(vk)
+        && (vk as u16 != VK_SPACE || space_allowed);
+
+    let dec = app.timing.on_keydown(vk, ev_time_ms, allow_block);
+    if dec.block {
+        if app.debug_log.load(Ordering::Relaxed) {
+            eprintln!("[smart-t9] CHATTER BLOCK vk=0x{:02X} gap={:?}ms", vk, dec.gap_ms);
+        }
+        return 1;
+    }
+
+    if vk as u16 == VK_SPACE {
+        if handle_word_boundary(app, hwnd, Delim::Space) {
+            return 1;
+        }
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+    if vk as u16 == VK_RETURN {
+        if handle_word_boundary(app, hwnd, Delim::Return) {
+            return 1;
+        }
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+
+    if is_never_block_vk(vk) {
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    }
+
+    let Some(ch) = translate_vk(vk_u32, kb.scanCode, hwnd) else {
+        return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+    };
+
+    if ch.is_alphabetic() {
+        if let Ok(mut w) = app.word.lock() {
+            w.last_fix = None;
+            if w.chars.len() < 40 {
+                w.chars.push(ch);
+                w.vks.push(vk);
+                w.gaps_ms.push(dec.gap_ms.unwrap_or(999));
+            } else {
+                w.dirty = true;
+            }
+        }
+    } else if matches!(ch, ',' | '!' | '?' | ';' | ':' | ')' | ']' | '"' | '.') {
+        if handle_word_boundary(app, hwnd, Delim::Char(ch)) {
+            return 1;
+        }
+    } else if let Ok(mut w) = app.word.lock() {
+        w.last_fix = None;
+        w.dirty = true;
+    }
+
+    CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam)
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam as u32;
+        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
+            if let Some(app) = APP.get() {
+                if let Ok(mut w) = app.word.lock() {
+                    w.clear_all();
+                }
+            }
+        }
+    }
+    CallNextHookEx(MOUSE_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam)
+}
+
+fn persist_config_async(app: &AppState) {
+    if let Ok(cfg) = app.config.lock() {
+        let _ = app.saver_tx.send(SaverMsg::SaveConfig(cfg.render_ini()));
+    }
+}
+
+fn toggle_enabled(app: &AppState) {
+    let next = !app.enabled.load(Ordering::Relaxed);
+    app.enabled.store(next, Ordering::Relaxed);
+    if let Ok(mut c) = app.config.lock() {
+        c.enabled = next;
+    }
+    if !next {
+        app.timing.clear_down_states();
+        if let Ok(mut w) = app.word.lock() {
+            w.clear_all();
+        }
+    }
+    persist_config_async(app);
+    update_tray_icon(app, true);
+}
+
+unsafe fn create_tray_icon(active: bool) -> HICON {
+    if active {
+        // Use the embedded custom PE icon when active (falls back to green dot in CLI mode).
+        let hinst = GetModuleHandleW(null());
+        let loaded = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+        if !loaded.is_null() {
+            return loaded as HICON;
+        }
+    }
+    let size = 16usize;
+    let mut pixels = vec![0u32; size * size];
+    let color: u32 = if active { 0xFF2ECC71 } else { 0xFFF39C12 };
+    let border: u32 = 0xFF14181E;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d <= 5.2 {
+                pixels[y * size + x] = color;
+            } else if d <= 6.8 {
+                pixels[y * size + x] = border;
+            }
+        }
+    }
+    let hbm_color = CreateBitmap(size as i32, size as i32, 1, 32, pixels.as_ptr() as *const _);
+    let mask = vec![0u8; size * size / 8];
+    let hbm_mask = CreateBitmap(size as i32, size as i32, 1, 1, mask.as_ptr() as *const _);
+    let ii = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: hbm_mask,
+        hbmColor: hbm_color,
+    };
+    let hicon = CreateIconIndirect(&ii);
+    if !hbm_color.is_null() {
+        DeleteObject(hbm_color);
+    }
+    if !hbm_mask.is_null() {
+        DeleteObject(hbm_mask);
+    }
+    hicon
+}
+
+fn fill_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
+    let encoded: Vec<u16> = text.encode_utf16().take(nid.szTip.len() - 1).collect();
+    nid.szTip.fill(0);
+    for (i, &u) in encoded.iter().enumerate() {
+        nid.szTip[i] = u;
+    }
+}
+
+fn update_tray_icon(app: &AppState, force: bool) {
+    let hwnd = app.tray_hwnd.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    let active = app.enabled.load(Ordering::Relaxed);
+    let blocked = app.timing.total_blocked.load(Ordering::Relaxed);
+    let fixed = app.total_typos_fixed.load(Ordering::Relaxed) + app.total_chatter_collapses.load(Ordering::Relaxed);
+    let sig = (active as u32) ^ ((blocked as u32).wrapping_mul(31)) ^ ((fixed as u32).wrapping_mul(97));
+    if !force && app.last_tip_hash.swap(sig, Ordering::Relaxed) == sig {
+        return;
+    }
+    app.last_tip_hash.store(sig, Ordering::Relaxed);
+
+    unsafe {
+        let icon = create_tray_icon(active);
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        nid.hIcon = icon;
+        let tip = if app.model.word_entries == 0 {
+            format!("smart-t9 v2 [{} | NO MODEL] | {:.1} MB | chatter: {}", if active { "ON" } else { "PAUSED" }, current_working_set_mb(), blocked)
+        } else {
+            format!("smart-t9 v2 [{}] | {:.1} MB | chatter: {} | fixed: {}", if active { "ON" } else { "PAUSED" }, current_working_set_mb(), blocked, fixed)
+        };
+        fill_tip(&mut nid, &tip);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if !icon.is_null() {
+            DestroyIcon(icon);
+        }
+    }
+}
+
+fn show_stats_dialog(app: &AppState) {
+    let mem = current_working_set_mb();
+    let blocked = app.timing.total_blocked.load(Ordering::Relaxed);
+    let backoffs = app.timing.total_false_block_backoffs.load(Ordering::Relaxed);
+    let collapses = app.total_chatter_collapses.load(Ordering::Relaxed);
+    let typos = app.total_typos_fixed.load(Ordering::Relaxed);
+    let undos = app.total_undos_live.load(Ordering::Relaxed);
+    let model_stats = app.model.stats();
+
+    let mut keys_line = String::new();
+    for k in app.timing.key_snapshot_sorted().into_iter().take(6) {
+        keys_line.push_str(&format!(
+            "\n  VK 0x{:02X}: порог {} мс | блок {} | дребезг {} | норм {}",
+            k.vk, k.block_ms, k.blocked_count, k.short_bounces, k.normal_taps
+        ));
+    }
+    if keys_line.is_empty() {
+        keys_line = "\n  (пока нет данных)".to_string();
+    }
+
+    let msg = format!(
+        "smart-t9 v2 — статистика\n\n\
+         RAM (Working Set): {:.2} МБ\n\
+         Модель: {:.2} МБ ({} char n-gram, {} words, {:.2} МБ morph Bloom)\n\
+         Фуллскрин-обход активен сейчас: {}\n\n\
+         Срезано аппаратного дребезга: {}\n\
+         Самооткатов порога: {}\n\
+         Схлопнуто двойных букв: {}\n\
+         Исправлено опечаток: {}\n\
+         Отмен по Backspace (защищено навсегда): {}\n\n\
+         Адаптация по клавишам (сохраняется в keys_state.bin):{}",
+        mem,
+        model_stats.file_bytes as f64 / (1024.0 * 1024.0),
+        model_stats.char_entries,
+        model_stats.word_entries,
+        model_stats.bloom_bytes as f64 / (1024.0 * 1024.0),
+        if app.is_fullscreen.load(Ordering::Relaxed) { "да" } else { "нет" },
+        blocked,
+        backoffs,
+        collapses,
+        typos,
+        undos,
+        keys_line
+    );
+    let title = wide("smart-t9 v2");
+    let text = wide(&msg);
+    unsafe {
+        MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND, app: &AppState) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let active = app.enabled.load(Ordering::Relaxed);
+    let typos = app.autocorrect.load(Ordering::Relaxed);
+    let hard = app.hard_block.load(Ordering::Relaxed);
+
+    let status = wide(&format!(
+        "smart-t9 v2  |  {:.1} MB  |  {} blocked / {} fixed",
+        current_working_set_mb(),
+        app.timing.total_blocked.load(Ordering::Relaxed),
+        app.total_typos_fixed.load(Ordering::Relaxed) + app.total_chatter_collapses.load(Ordering::Relaxed),
+    ));
+    AppendMenuW(menu, MF_STRING, ID_STATUS, status.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
+    let l_on = wide("Включено (Ctrl+Alt+P)");
+    AppendMenuW(menu, MF_STRING | if active { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_ENABLED, l_on.as_ptr());
+    let l_ty = wide("Автоисправление опечаток");
+    AppendMenuW(menu, MF_STRING | if typos { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_TYPOS, l_ty.as_ptr());
+    let l_hb = wide("Аппаратный антидребезг");
+    AppendMenuW(menu, MF_STRING | if hard { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_HARD_BLOCK, l_hb.as_ptr());
+    let autostart = install::autostart_enabled();
+    let l_as = wide("Автозапуск с Windows");
+    AppendMenuW(menu, MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_AUTOSTART, l_as.as_ptr());
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    let l_st = wide("Статистика и клавиши...");
+    AppendMenuW(menu, MF_STRING, ID_SHOW_STATS, l_st.as_ptr());
+    let l_cf = wide("Открыть config.ini");
+    AppendMenuW(menu, MF_STRING, ID_OPEN_CONFIG, l_cf.as_ptr());
+    let l_rl = wide("Перечитать config.ini");
+    AppendMenuW(menu, MF_STRING, ID_RELOAD_CONFIG, l_rl.as_ptr());
+    let l_od = wide("Открыть папку");
+    AppendMenuW(menu, MF_STRING, ID_OPEN_DIR, l_od.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    let l_un = wide("Удалить с ПК...");
+    AppendMenuW(menu, MF_STRING, ID_UNINSTALL, l_un.as_ptr());
+    let l_ex = wide("Выход");
+    AppendMenuW(menu, MF_STRING, ID_EXIT, l_ex.as_ptr());
+
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, null()) as usize;
+    DestroyMenu(menu);
+
+    match cmd {
+        ID_TOGGLE_ENABLED => toggle_enabled(app),
+        ID_TOGGLE_TYPOS => {
+            let next = !app.autocorrect.load(Ordering::Relaxed);
+            app.autocorrect.store(next, Ordering::Relaxed);
+            if let Ok(mut c) = app.config.lock() {
+                c.autocorrect_typos = next;
+            }
+            persist_config_async(app);
+        }
+        ID_TOGGLE_HARD_BLOCK => {
+            let next = !app.hard_block.load(Ordering::Relaxed);
+            app.hard_block.store(next, Ordering::Relaxed);
+            if let Ok(mut c) = app.config.lock() {
+                c.chatter_hard_block = next;
+            }
+            persist_config_async(app);
+        }
+        ID_SHOW_STATS | ID_STATUS => show_stats_dialog(app),
+        ID_OPEN_CONFIG => {
+            let op = wide("open");
+            let file = wide(&app.config_path.to_string_lossy());
+            ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL);
+        }
+        ID_RELOAD_CONFIG => {
+            let new_cfg = Config::load_or_create(&app.config_path);
+            app.enabled.store(new_cfg.enabled, Ordering::Relaxed);
+            app.autocorrect.store(new_cfg.autocorrect_typos, Ordering::Relaxed);
+            app.hard_block.store(new_cfg.chatter_hard_block, Ordering::Relaxed);
+            app.fullscreen_bypass.store(new_cfg.fullscreen_bypass, Ordering::Relaxed);
+            app.timing.update_bounds(new_cfg.chatter_initial_ms, new_cfg.chatter_max_block_ms);
+            if let Ok(mut c) = app.config.lock() {
+                *c = new_cfg;
+            }
+            if let Ok(mut cache) = app.hwnd_cache.lock() {
+                cache.hwnd = 0;
+            }
+            update_tray_icon(app, true);
+        }
+        ID_OPEN_DIR => {
+            let op = wide("open");
+            let dir = wide(&app.base_dir.to_string_lossy());
+            ShellExecuteW(null_mut(), op.as_ptr(), dir.as_ptr(), null(), null(), SW_SHOWNORMAL);
+        }
+        ID_TOGGLE_AUTOSTART => {
+            let next = !install::autostart_enabled();
+            let target = std::env::current_exe().unwrap_or_else(|_| install::installed_exe_path());
+            let _ = install::set_autostart(next, &target);
+        }
+        ID_UNINSTALL => {
+            app.running.store(false, Ordering::Relaxed);
+            install::uninstall_from_tray(hwnd);
+        }
+        ID_EXIT => {
+            let _ = app.saver_tx.send(SaverMsg::FlushNow);
+            app.running.store(false, Ordering::Relaxed);
+            DestroyWindow(hwnd);
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            let ev = lparam as u32;
+            if ev == WM_RBUTTONUP || ev == WM_LBUTTONDOWN {
+                if let Some(app) = APP.get() {
+                    show_tray_menu(hwnd, app);
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            if let Some(app) = APP.get() {
+                app.running.store(false, Ordering::Relaxed);
+                let _ = app.saver_tx.send(SaverMsg::FlushNow);
+            }
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn flush_snapshots_off_lock(app: &AppState) {
+    // Take tiny memory snapshots inside quick locks (< 5 µs), then do ALL disk I/O + fsync outside locks!
+    let user_snap = app.user.lock().ok().and_then(|mut u| u.snapshot_bytes());
+    if let Some(bytes) = user_snap {
+        let _ = write_bytes_atomic(&app.user_path, &bytes);
+    }
+    if let Some(bytes) = app.timing.snapshot_bytes() {
+        let _ = write_bytes_atomic(&app.keys_path, &bytes);
+    }
+}
+
+pub fn run_daemon(base_dir: PathBuf, model_path: PathBuf, debug_log: bool) -> Result<(), String> {
+    let model = if model_path.exists() {
+        Arc::new(LanguageModel::load(&model_path).map_err(|e| format!("failed to load model: {e}"))?)
+    } else {
+        Arc::new(LanguageModel::empty())
+    };
+    run_daemon_with_model(base_dir, model, debug_log)
+}
+
+pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug_log: bool) -> Result<(), String> {
+    let mutex_name = wide("Local\\SmartT9SingleInstance");
+    let mutex = unsafe { CreateMutexW(null(), 1, mutex_name.as_ptr()) };
+    if mutex.is_null() {
+        return Err("failed to create single-instance mutex".into());
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(mutex) };
+        return Err("smart-t9 is already running".into());
+    }
+
+    let config_path = base_dir.join("config.ini");
+    let user_path = base_dir.join("user_state.bin");
+    let keys_path = base_dir.join("keys_state.bin");
+    let mut cfg = Config::load_or_create(&config_path);
+    if debug_log {
+        cfg.debug_log = true;
+    }
+
+    let user = UserProfile::load_or_new(&user_path);
+    let timing = KeyTimingTracker::new(cfg.chatter_initial_ms, cfg.chatter_max_block_ms);
+    timing.load_state(&keys_path);
+
+    let use_mouse_hook = cfg.mouse_hook;
+    let (saver_tx, saver_rx) = mpsc::channel::<SaverMsg>();
+
+    let app = Arc::new(AppState {
+        base_dir,
+        config_path,
+        user_path,
+        keys_path,
+        model,
+        timing,
+        enabled: AtomicBool::new(cfg.enabled),
+        autocorrect: AtomicBool::new(cfg.autocorrect_typos),
+        hard_block: AtomicBool::new(cfg.chatter_hard_block),
+        fullscreen_bypass: AtomicBool::new(cfg.fullscreen_bypass),
+        debug_log: AtomicBool::new(cfg.debug_log),
+        running: AtomicBool::new(true),
+        is_fullscreen: AtomicBool::new(false),
+        last_tip_hash: AtomicU32::new(0),
+        config: Mutex::new(cfg),
+        user: Mutex::new(user),
+        word: Mutex::new(LiveWord::new()),
+        hwnd_cache: Mutex::new(HwndCache { hwnd: 0, excluded: false }),
+        saver_tx,
+        total_typos_fixed: AtomicU64::new(0),
+        total_chatter_collapses: AtomicU64::new(0),
+        total_undos_live: AtomicU64::new(0),
+        tray_hwnd: AtomicIsize::new(0),
+        hotkey_down: AtomicBool::new(false),
+    });
+
+    let _ = APP.set(app.clone());
+
+    // Background thread handles fullscreen polling (2s), off-lock snapshot saving (30s), and config writes.
+    let saver_app = app.clone();
+    let saver_handle = thread::Builder::new()
+        .name("smart-t9-saver".into())
+        .spawn(move || {
+            let mut ticks = 0u32;
+            loop {
+                match saver_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(SaverMsg::SaveConfig(body)) => {
+                        let _ = write_bytes_atomic(&saver_app.config_path, body.as_bytes());
+                    }
+                    Ok(SaverMsg::FlushNow) => {
+                        flush_snapshots_off_lock(&saver_app);
+                    }
+                    Ok(SaverMsg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        flush_snapshots_off_lock(&saver_app);
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if saver_app.fullscreen_bypass.load(Ordering::Relaxed) {
+                            saver_app.is_fullscreen.store(query_is_fullscreen(), Ordering::Relaxed);
+                        } else {
+                            saver_app.is_fullscreen.store(false, Ordering::Relaxed);
+                        }
+                        ticks += 1;
+                        if ticks >= 15 {
+                            ticks = 0;
+                            flush_snapshots_off_lock(&saver_app);
+                            update_tray_icon(&saver_app, false);
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn saver thread: {e}"))?;
+
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        let cls_name = wide("SmartT9TrayClass");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: cls_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            0,
+            cls_name.as_ptr(),
+            wide("smart-t9 v2").as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if hwnd.is_null() {
+            let _ = app.saver_tx.send(SaverMsg::Stop);
+            CloseHandle(mutex);
+            return Err("failed to create tray window".into());
+        }
+        app.tray_hwnd.store(hwnd as isize, Ordering::Relaxed);
+
+        let icon = create_tray_icon(app.enabled.load(Ordering::Relaxed));
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = icon;
+        let init_tip = if app.model.word_entries == 0 {
+            "smart-t9 v2 [ON | NO MODEL]"
+        } else {
+            "smart-t9 v2 [ON]"
+        };
+        fill_tip(&mut nid, init_tip);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+        if !icon.is_null() {
+            DestroyIcon(icon);
+        }
+
+        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hinst, 0);
+        let ms = if use_mouse_hook {
+            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0)
+        } else {
+            null_mut()
+        };
+        if kb.is_null() {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            DestroyWindow(hwnd);
+            let _ = app.saver_tx.send(SaverMsg::Stop);
+            CloseHandle(mutex);
+            return Err("SetWindowsHookExW(WH_KEYBOARD_LL) failed".into());
+        }
+        KB_HOOK.store(kb as isize, Ordering::Relaxed);
+        MOUSE_HOOK.store(ms as isize, Ordering::Relaxed);
+
+        if debug_log {
+            let st = app.model.stats();
+            eprintln!(
+                "[smart-t9 v2] Running | RAM={:.2} MB | model={} chars / {} words / {:.2} MB bloom | mouse_hook={} | Ctrl+Alt+P to pause",
+                current_working_set_mb(),
+                st.char_entries,
+                st.word_entries,
+                st.bloom_bytes as f64 / (1024.0 * 1024.0),
+                use_mouse_hook
+            );
+        }
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        app.running.store(false, Ordering::Relaxed);
+        UnhookWindowsHookEx(kb);
+        if !ms.is_null() {
+            UnhookWindowsHookEx(ms);
+        }
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        CloseHandle(mutex);
+    }
+
+    let _ = app.saver_tx.send(SaverMsg::Stop);
+    let _ = saver_handle.join();
+    Ok(())
+}
