@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.png" alt="smart-t9 — Adaptive anti-chatter & Bayesian typo fixer for Windows" width="100%" />
+  <img src="assets/banner.png" alt="smart-t9 — адаптивный антидребезг клавиатуры и автофикс опечаток для Windows" width="100%" />
 </p>
 
 <p align="center">
@@ -11,139 +11,145 @@
 </p>
 
 <p align="center">
-  <b>English</b> · <a href="README.ru.md">Русский</a>
+  <b>Русский</b> · <a href="README.en.md">English</a>
 </p>
 
-**smart-t9** is a tiny Windows tray utility written in pure Rust (`std` + `windows-sys`) that fixes **mechanical switch chatter** (`helloo`, `приветт`) and **common RU/EN typos** (`teh`, `becuase`, `пирвет`, `превет`, `спасиба`, `харашо`) without eating RAM, without LLMs, without hardcoded word lists, and **without ever logging what you type**.
+**smart-t9** — ультралёгкая фоновая утилита для Windows на чистом Rust (`std` + `windows-sys`). Лечит **дребезг механических свичей** (`приветт`, `helloo`) и **типичные RU/EN опечатки** (`пирвет`, `превет`, `спасиба`, `харашо`, `teh`, `becuase`) — без нейросетей, без захардкоженных списков слов, без сети и **без логирования текста**.
 
 ---
 
-## Why not a fixed debounce timer?
+## Зачем, если есть обычный таймер антидребезга?
 
-| Approach | Dying switch (`38 ms` bounce) | Healthy keys (`30 ms` fast tap) | Slow chatter (`65 ms`) | Intentional doubles (`address`, `оттуда`) | RAM |
+| Подход | Больной свич (`38 мс` дребезг) | Здоровые клавиши (`30 мс` быстрый тап) | Медленный дребезг (`65 мс`) | Намеренные двойные (`оттуда`, `класс`, `address`) | RAM |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| Fixed global debounce (`50 ms`) | Blocks | Eats real taps | Misses | Can eat them | ~1 MB |
-| Full spellchecker / LLM | Misses | OK | Only after Space | Sometimes mangles slang | 100 MB – 2 GB |
-| **smart-t9** | **Learns per key** | **Stays untouched** | **Bayesian timing + LM** | **Protected** | **~12 MB** |
+| Глобальный дебаунс (`50 мс`) | Блочит | Съедает реальные тапы | Пропускает | Может съесть | ~1 МБ |
+| Спеллчекер / LLM | Пропускает | Ок | Только после пробела | Иногда ломает сленг | 100 МБ – 2 ГБ |
+| **smart-t9** | **Учит порог под кнопку** | **Не трогает** | **Тайминг + Байес** | **Защищает** | **~12 МБ** |
 
-## How it works
+## Как устроено
 
 ```mermaid
 flowchart LR
-    K["WH_KEYBOARD_LL\n(kb.time, ms)"] --> G{"Game / Fullscreen\nor Excluded EXE?"}
-    G -->|yes| P["Pass through"]
-    G -->|no| D["Per-key adaptive debounce\n(sliding histogram + decay)"]
-    D -->|bounce| B["Block duplicate\nbefore it appears"]
-    D -->|pass| W["Stack buffer [char; 40]\n(gaps in ms)"]
-    W -->|"Space / Enter / punct"| E["Bayesian Noisy-Channel Engine\n(char 6-gram + unigram + Bloom)"]
-    E -->|high posterior gain| S["Atomic SendInput\n(sync, tagged dwExtraInfo)"]
-    E -->|keep| U["Unknown-word hash\n(accept counter)"]
-    S -.->|"1x Backspace\n(except Enter)"| R["Restore original +\nforever undo-protect hash"]
+    K["WH_KEYBOARD_LL\n(kb.time, ms)"] --> G{"Фуллскрин-игра\nили исключение?"}
+    G -->|да| P["Пропуск без вмешательства"]
+    G -->|нет| D["Адаптивный дебаунс на клавишу\n(гистограмма + затухание)"]
+    D -->|дребезг| B["Гасит повтор\nдо появления на экране"]
+    D -->|ок| W["Стековый буфер [char; 40]\n(паузы в мс)"]
+    W -->|"Пробел / Enter / знак"| E["Байесовский движок\n(char 6-gram + униграммы + Bloom)"]
+    E -->|сильный выигрыш| S["Атомарный SendInput\n(синхронно, dwExtraInfo)"]
+    E -->|оставить| U["Хэш неизвестного слова\n(счётчик принятий)"]
+    S -.->|"1× Backspace\n(кроме Enter)"| R["Откат оригинала +\nвечная защита хэша"]
 ```
 
-### Key features
+### Главные фичи
 
-- **Per-key hardware chatter detector (`keys_state.bin`, `ST9K` v1)**
-  - Measures true physical `WM_KEYUP → WM_KEYDOWN` gaps using the kernel event timestamp (`kb.time`), wraparound-safe across `u32::MAX` (49.7 days) and immune to thread scheduling stalls.
-  - Ignores Windows OS auto-repeat when a key is held down.
-  - Maintains a sliding 24-bin histogram per `vkCode` with exponential decay every 256 taps and a `>= 1.5%` bounce-rate gate — stray fast taps never permanently raise a healthy switch's threshold.
-  - Automatically backs off when you immediately re-press the blocked key or hit `Backspace`.
-- **Compact zero-hardcode statistical model (`data/model.bin`, `ST9M` v2 — 10 MB)**
-  - **241,033** character n-grams (order 1..6, Stupid Backoff, script-isolated word boundaries).
-  - **198,627** 48-bit hashed RU/EN word unigrams (zero plaintext stored).
-  - **2.0 MB** morphological Bloom filter (~1.53M Russian wordforms) so rare valid inflections are never mangled.
-  - Trained from open corpora (`FrequencyWords` OpenSubtitles, Leeds web top-50k, `danakt/russian-words`).
-- **Smart Noisy-Channel correction (`engine.rs`)**
-  - Stack-allocated `[char; 40]` hot path — **~7.5 µs** per word.
-  - `channel_prior` applied *before* threshold gating, heavy boundary penalties on `Delete`/`Insert`, and a short-word guard (`<= 4` chars) to protect slang and tech abbreviations.
-  - Recovers transpositions (`пирвет → привет`, `becuase → because`), missing doubles (`отуда → оттуда`, `група → группа`), adjacent-key slips (`пртвет → привет`), unstressed vowels & phonetics (`превет → привет`, `спасиба → спасибо`, `харашо → хорошо`, `зделал → сделал`), and fast/triple switch bounces (`приветтт → привет`).
-  - Leaves intentional doubles (`оттуда`, `класс`, `группа`, `оффлайн`, `address`, `committee`), expressive elongations (`даааа`, `привееет`), `ё`, mixed-script tokens, code identifiers, URLs, filenames, and short acronyms untouched.
-- **Privacy & game safety**
-  - **Zero network access. Zero telemetry. Zero plaintext logs.**
-  - `user_state.bin` (`ST9U` v2) holds only irreversible 48-bit salted hashes split into a dedicated non-evictable 16 KB `undo_protect` table and a 64 KB unknown-word acceptance table.
-  - Auto-bypasses fullscreen games via `SHQueryUserNotificationState`.
-  - Default exclusion list includes popular games and password managers (`config.ini`).
-  - `WH_MOUSE_LL` is disabled by default so 1000–8000 Hz gaming mice see zero hook overhead.
-  - Zero `fsync` under hook locks (off-lock atomic snapshots every 30 s).
-  - Synchronous `SendInput` batching tagged with `dwExtraInfo` eliminates cross-thread keystroke races, and `Undo` is disabled on `Enter` so chat apps never resend messages.
+- **Адаптивный пер-кнопочный антидребезг (`keys_state.bin`, `ST9K` v1)**
+  - Меряет реальную физическую паузу `WM_KEYUP → WM_KEYDOWN` по системному `kb.time` (безопасно к переполнению `u32::MAX` каждые 49.7 дня и к фризам потока).
+  - Полностью игнорирует системный автоповтор при удержании клавиши.
+  - Держит скользящую 24-биновую гистограмму на каждый `vkCode` с экспоненциальным затуханием каждые 256 нажатий и порогом доли дребезга `>= 1.5%` — случайные быстрые нажатия за месяц не испортят здоровую кнопку.
+  - Сам откатывает порог вниз, если сразу повторно нажать заблокированную клавишу или нажать `Backspace`.
+- **Компактная модель без хардкода (`data/model.bin`, `ST9M` v2 — 10 МБ)**
+  - **241,033** символьных n-грамм (порядок 1..6, Stupid Backoff, раздельные границы скриптов RU/EN).
+  - **198,627** 48-битных хэшей RU/EN униграмм (открытые слова внутри не хранятся).
+  - **2.0 МБ** морфологический Bloom-фильтр (~1.53M русских словоформ), чтобы редкие валидные падежи не калечились.
+  - Обучена на открытых корпусах (OpenSubtitles, Leeds web top-50k, `danakt/russian-words`).
+- **Умный Noisy-Channel движок (`engine.rs`)**
+  - Стековые буферы `[char; 40]` без аллокаций — **~7.5 µs** на слово.
+  - `channel_prior` применяется *до* сравнения с порогом, жёсткий штраф на удаление/вставку с краёв и защита коротких слов (`<= 4` букв) берегут сленг и сокращения.
+  - Чинит перестановки (`пирвет → привет`, `becuase → because`), пропущенные двойные (`отуда → оттуда`, `група → группа`), соседние клавиши ЙЦУКЕН/QWERTY (`пртвет → привет`), безударные гласные и фонетику (`превет → привет`, `спасиба → спасибо`, `харашо → хорошо`, `зделал → сделал`), двойной/тройной дребезг (`приветтт → привет`).
+  - Не трогает намеренные двойные (`оттуда`, `класс`, `группа`, `эффект`, `оффлайн`, `address`), растягивания (`даааа`, `привееет`), букву `ё`, смешанную раскладку, код/URL/имена файлов и короткие акронимы.
+- **Приватность и безопасность в играх**
+  - **Ноль сети. Ноль телеметрии. Ноль логов текста.**
+  - `user_state.bin` (`ST9U` v2) хранит только необратимые 48-битные хэши: отдельные **16 КБ** под вечную защиту откатов (`undo_protect`) и **64 КБ** под неизвестные модели слова.
+  - Автоматический обход полноэкранных игр (`SHQueryUserNotificationState`).
+  - Встроенный чёрный список игр и менеджеров паролей в `config.ini`.
+  - `WH_MOUSE_LL` выключен по умолчанию — 0 лишней нагрузки на игровые мышки 1000–8000 Hz.
+  - Никакого `fsync` под локом хука (фоновый сброс снапшотов раз в 30 сек).
+  - Синхронный атомарный `SendInput` с меткой `dwExtraInfo` (следующая буква не обгоняет бэкспейсы) и отключённый `Undo` на `Enter` (в чатах не улетит второе сообщение).
 
-## Quick benchmarks (real measurements)
+## Реальные замеры
 
-| Metric | Value |
+| Метрика | Значение |
 | --- | --- |
-| Standalone binary (`smart-t9.exe`, model + icon embedded) | **10.52 MB** |
-| Private RAM (daemon idle) | **~12 MB** |
-| Idle CPU | **~0%** |
-| Model load time | **~3 ms** |
-| Average `analyze_word` latency (3,600 calls) | **7.54 µs** |
-| Regression & adversarial suite | **149 / 151** (`помошник`, `чот` are honest corpus trade-offs; 1× Backspace protects forever) |
-| Hardware & stateful checks (`undo-iso`, `healthy-aging`, `wrap`, `chatter-adapt`, `persist`) | **5 / 5 pass** |
+| Автономный `smart-t9.exe` (модель + иконка внутри) | **10.52 МБ** |
+| Private RAM (в фоне) | **~12 МБ** |
+| CPU в простое | **~0%** |
+| Загрузка модели | **~3 мс** |
+| Среднее время `analyze_word` (3,600 вызовов) | **7.54 µs** |
+| Набор тестов и сленг/антидребезг проверок | **149 / 151** (`помошник` и `чот` — честные компромиссы корпуса; 1× Backspace защищает навсегда) |
+| Тесты железа и состояния (`undo-iso`, `healthy-aging`, `wrap`, `chatter-adapt`, `persist`) | **5 / 5 OK** |
 
-## Install
+## Установка
 
-Download `smart-t9.exe` from the [latest Release](https://github.com/Ares123134/smart-t9/releases/latest) and run it:
+Скачай `smart-t9.exe` из [последнего релиза](https://github.com/Ares123134/smart-t9/releases/latest) и запусти:
 
-1. On first run, it copies itself to `%LOCALAPPDATA%\smart-t9\smart-t9.exe` (no admin required), enables per-user autostart (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SmartT9`), and starts in the system tray.
-2. You can delete the downloaded copy afterwards.
-3. Running a newer `smart-t9.exe` gracefully closes the old instance via `WM_CLOSE` and updates in place.
+1. При первом запуске программа сама скопируется в `%LOCALAPPDATA%\smart-t9\smart-t9.exe` (права админа не нужны), добавится в автозапуск текущего пользователя (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SmartT9`) и появится в трее.
+2. Скачанный файл после установки можно удалить.
+3. Запуск новой версии поверх аккуратно закрывает старый процесс через `WM_CLOSE` и обновляется на месте.
 
-> **Windows SmartScreen:** this executable is not signed with a paid EV certificate, so Windows Defender SmartScreen may show *"Windows protected your PC"* on first launch. Click **More info → Run anyway** (or build it yourself in one command below).
+> **Windows SmartScreen:** бинарник без платной цифровой подписи, поэтому при первом запуске Windows покажет «Система Windows защитила ваш компьютер». Нажми **«Подробнее» → «Выполнить в любом случае»** — либо собери сам одной командой ниже.
 
-## Controls
+## Управление
 
-| Action | How |
+| Действие | Как сделать |
 | --- | --- |
-| Pause / Resume | `Ctrl + Alt + P` (or tray menu) |
-| Undo last fix & protect word forever | `Backspace` immediately after Space/punctuation (disabled on `Enter`) |
-| Tune thresholds / excluded apps | Tray → **Open `config.ini`** → **Reload `config.ini`** |
-| Toggle Windows autostart | Tray → **Автозапуск с Windows** |
-| Full uninstall | Tray → **Удалить с ПК...** or `smart-t9.exe --uninstall` |
-| Run portable (no install / no registry) | `smart-t9.exe --no-install` |
+| Пауза / возобновить | `Ctrl + Alt + P` (или меню в трее) |
+| Откатить правку и запомнить слово навсегда | `Backspace` сразу после пробела/знака (на `Enter` отключено) |
+| Настройки и исключения процессов | ПКМ по иконке в трее → «Открыть config.ini» → «Перечитать config.ini» |
+| Автозапуск с Windows | Меню в трее → «Автозапуск с Windows» |
+| Полное удаление | Меню в трее → «Удалить с ПК...» или `smart-t9.exe --uninstall` |
+| Портативный запуск (без установки и реестра) | `smart-t9.exe --no-install` |
 
-## Build from source
+## Сборка из исходников
 
-Requires Rust (`x86_64-pc-windows-msvc`). `data/model.bin` and `assets/smart-t9.ico` are included in the repo and embedded automatically via the default `embed-model` feature:
+Нужен Rust (`x86_64-pc-windows-msvc`). `data/model.bin` и `assets/smart-t9.ico` уже лежат в репозитории и автоматически встраиваются через feature `embed-model` (включена по умолчанию):
 
 ```powershell
 cargo build --release
 ```
 
-Outputs:
-- `target/release/smart-t9.exe` — standalone tray app with embedded model and icon.
-- `target/release/smart-t9-cli.exe` — trainer, word inspector, benchmark, tests, and console debug runner.
+Готовые файлы:
+- `target/release/smart-t9.exe` — автономная утилита с треем, иконкой и встроенной моделью.
+- `target/release/smart-t9-cli.exe` — тренер модели, инспектор слов, тесты, бенчмарк и консольный запуск с живым логом.
 
-Without embedding the model:
+Сборка без встраивания модели:
 
 ```powershell
 cargo build --release --no-default-features
 ```
 
-### CLI commands
+### Команды CLI
 
 ```powershell
-# Inspect a single word (simulate duplicate key gap in ms)
+# Проверка одного слова (с имитацией интервала дубля в мс)
 .\target\release\smart-t9-cli.exe check "приветт" --gap-ms 65 --model data\model.bin
 
-# Run accuracy + hardware chatter simulation + persistence tests
+# Прогон тестов (точность, адаптация, затухание, переполнение kb.time, undo)
 .\target\release\smart-t9-cli.exe test --model data\model.bin
 
-# Run latency benchmark
+# Бенчмарк задержки и памяти
 .\target\release\smart-t9-cli.exe bench --model data\model.bin
 
-# Foreground daemon with live BLOCK / FIX / UNDO / SKIP log
+# Запуск в консоли с живым выводом BLOCK / FIX / UNDO / SKIP
 .\target\release\smart-t9-cli.exe run --model data\model.bin
 
-# Train a custom model from your own UTF-8 text corpus
+# Переобучение модели на своём UTF-8 тексте
 .\target\release\smart-t9-cli.exe train --out data\model.bin --text my_corpus.txt
 ```
 
-## Training corpora
+## Открытые корпуса для модели
 
-The bundled `data/model.bin` was trained from open-license/public corpora:
-- [hermitdave/FrequencyWords](https://github.com/hermitdave/FrequencyWords) (OpenSubtitles 2018 RU/EN frequency lists)
-- [hingston/russian](https://github.com/hingston/russian) (Leeds Russian top-50k web/news words)
-- [danakt/russian-words](https://github.com/danakt/russian-words) (~1.53M Russian wordforms compiled into a 2 MB Bloom filter)
+Встроенный `data/model.bin` обучен на открытых корпусах:
+- [hermitdave/FrequencyWords](https://github.com/hermitdave/FrequencyWords) (OpenSubtitles 2018 RU/EN)
+- [hingston/russian](https://github.com/hingston/russian) (Leeds Russian top-50k web/news)
+- [danakt/russian-words](https://github.com/danakt/russian-words) (~1.53M русских словоформ → 2 МБ Bloom-фильтр)
 
-## License
+---
 
-[MIT](LICENSE) — star the repo if it saved your dying switches!
+### English summary
+
+**smart-t9** is a tiny pure-Rust Windows tray utility (~10.5 MB single exe, ~12 MB Private RAM, ~7.5 µs/word, ~0% idle CPU) for **adaptive per-key mechanical switch anti-chatter** and **Bayesian RU/EN typo correction** with zero hardcoded word lists, zero network access, and zero plaintext logging. Full documentation: **[README.en.md](README.en.md)**.
+
+## Лицензия
+
+[MIT](LICENSE) — если спасло умирающие свичи, закинь звёздочку.
