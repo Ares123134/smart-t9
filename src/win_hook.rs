@@ -5,7 +5,7 @@
 //!   the v1 cross-thread race where the next physical letter overtook `Backspace`s).
 //! - ZERO `fsync`/disk I/O under hook locks (saver thread writes snapshots off-hook!).
 //! - Disables `UndoRecord` on `Enter` (prevents Telegram/Discord double-send bug).
-//! - Auto-bypasses fullscreen games via `SHQueryUserNotificationState`.
+//! - Auto-bypasses true fullscreen foreground apps/games (ignores `QUNS_BUSY` overlays & other monitors).
 //! - `WH_MOUSE_LL` is OFF by default (zero 8000 Hz gaming mouse stutter); uses lightweight
 //!   `GetAsyncKeyState(VK_LBUTTON/VK_RBUTTON)` transition bit instead.
 //! - Persists both `user_state.bin` (`ST9U` v2), `keys_state.bin` (`ST9K` v1), and tray
@@ -25,8 +25,12 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering}
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateBitmap, DeleteObject, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
@@ -40,17 +44,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{
     SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, LoadImageW, MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK, HICON, ICONINFO, IMAGE_ICON,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, LoadImageW, MessageBoxW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
+    GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, ICONINFO, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR,
+    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -178,14 +183,72 @@ fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn query_is_fullscreen() -> bool {
+/// Checks whether the ACTIVE foreground window is genuinely a fullscreen app/game.
+/// Intentionally ignores global `QUNS_BUSY` so transparent HUD overlays (e.g. click-through
+/// helpers) and fullscreen windows on a secondary monitor never kill typing on the active screen.
+fn is_foreground_fullscreen(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
     unsafe {
+        // Ignore transparent / tool / no-activate overlays.
+        let exstyle = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (exstyle & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 {
+            return false;
+        }
+        // Ignore normal maximized windows or windows with a title bar.
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if IsZoomed(hwnd) != 0 || (style & WS_CAPTION) != 0 {
+            return false;
+        }
+        // Ignore Windows desktop/shell surfaces and Chromium/Electron apps (F11 browser/IDE/Discord).
+        let mut cls = [0u16; 64];
+        let clen = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+        if clen > 0 {
+            let name = String::from_utf16_lossy(&cls[..clen as usize]);
+            if matches!(
+                name.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "Chrome_WidgetWin_1"
+            ) {
+                return false;
+            }
+        }
+        // Confirm the active window actually covers its entire monitor (handles both
+        // exclusive D3D fullscreen and borderless fullscreen games).
+        let mut wr: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut wr) == 0 {
+            return false;
+        }
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if mon.is_null() {
+            return false;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return false;
+        }
+        let mr = mi.rcMonitor;
+        let covers_monitor = wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom;
+        if covers_monitor {
+            return true;
+        }
         let mut state: i32 = 0;
-        if SHQueryUserNotificationState(&mut state) == 0 {
-            return state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY;
+        if SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN {
+            return true;
         }
     }
     false
+}
+
+fn query_is_fullscreen() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    is_foreground_fullscreen(hwnd)
 }
 
 fn query_exe_name_lower(hwnd: HWND) -> Option<String> {
@@ -216,28 +279,34 @@ fn query_exe_name_lower(hwnd: HWND) -> Option<String> {
 }
 
 fn is_hwnd_excluded(app: &AppState, hwnd: HWND) -> bool {
-    if app.fullscreen_bypass.load(Ordering::Relaxed) && app.is_fullscreen.load(Ordering::Relaxed) {
-        return true;
-    }
     let hval = hwnd as isize;
     if hval == 0 {
         return true;
     }
+    let fs_bypass = app.fullscreen_bypass.load(Ordering::Relaxed);
+    let mut cache_hit = false;
+    let mut cached_excluded = false;
     if let Ok(cache) = app.hwnd_cache.lock() {
         if cache.hwnd == hval {
-            return cache.excluded;
+            cache_hit = true;
+            cached_excluded = cache.excluded;
         }
+    }
+    if cache_hit {
+        return cached_excluded || (fs_bypass && app.is_fullscreen.load(Ordering::Relaxed));
     }
     let exe = query_exe_name_lower(hwnd);
     let excluded = match (&exe, app.config.lock()) {
         (Some(name), Ok(cfg)) => cfg.is_excluded_exe(name),
         _ => false,
     };
+    let fullscreen = fs_bypass && is_foreground_fullscreen(hwnd);
+    app.is_fullscreen.store(fullscreen, Ordering::Relaxed);
     if let Ok(mut cache) = app.hwnd_cache.lock() {
         cache.hwnd = hval;
         cache.excluded = excluded;
     }
-    excluded
+    excluded || fullscreen
 }
 
 #[inline]
