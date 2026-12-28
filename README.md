@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ares123134/smart-t9/releases/latest"><img src="https://img.shields.io/github/v/release/Ares123134/smart-t9?color=2ecc71&style=for-the-badge&labelColor=1b222c&label=%D0%A1%D0%9A%D0%90%D0%A7%D0%90%D0%A2%D0%AC%20EXE" alt="Скачать" /></a>
-  <a href="https://github.com/Ares123134/smart-t9/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Ares123134/smart-t9/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=1b222c" alt="CI" /></a>
+  <a href="https://github.com/AresW-dev/smart-t9/releases/latest"><img src="https://img.shields.io/github/v/release/AresW-dev/smart-t9?color=2ecc71&style=for-the-badge&labelColor=1b222c&label=%D0%A1%D0%9A%D0%90%D0%A7%D0%90%D0%A2%D0%AC%20EXE" alt="Скачать" /></a>
+  <a href="https://github.com/AresW-dev/smart-t9/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/AresW-dev/smart-t9/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=1b222c" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3498db?style=for-the-badge&labelColor=1b222c" alt="MIT" /></a>
 </p>
 
@@ -21,7 +21,7 @@
 
 ### Как поставить
 
-1. Скачай один файл **[smart-t9.exe](https://github.com/Ares123134/smart-t9/releases/latest)** и запусти.
+1. Скачай один файл **[smart-t9.exe](https://github.com/AresW-dev/smart-t9/releases/latest)** и запусти.
 2. Всё — сама скопируется к себе, встанет в автозапуск и сядет у часов. Права админа не нужны.
 
 > Если вылезет окно Windows «Система защитила ваш компьютер» — нажми **Подробнее → Выполнить в любом случае**. Подписи нет, потому что прога бесплатная; весь код открыт здесь.
@@ -63,7 +63,7 @@ cargo build --release                                  # сборка (моде�
 
 **smart-t9** is a tiny Windows tray app in pure Rust (**~12 MB RAM**, **0% idle CPU**, **10.5 MB single exe**, **no internet / no logging**) that stops keys from double-typing (`helloo → hello`, `приветт → привет`) and fixes common RU/EN typos (`becuase → because`, `teh → the`).
 
-- Download **[smart-t9.exe](https://github.com/Ares123134/smart-t9/releases/latest)** and run it (installs per-user with autostart; click **More info → Run anyway** on SmartScreen since it's unsigned).
+- Download **[smart-t9.exe](https://github.com/AresW-dev/smart-t9/releases/latest)** and run it (installs per-user with autostart; click **More info → Run anyway** on SmartScreen since it's unsigned).
 - Learns a separate timing threshold per failing key while leaving healthy keys and intentional doubles (`address`, `оттуда`) alone.
 - Auto-pauses in fullscreen games. `Ctrl+Alt+P` to toggle, `Backspace` right after a fix to undo and remember the word, or tray → **Удалить с ПК...** / `--uninstall` to remove.
 - Build from source: `cargo build --release` (MIT license).
