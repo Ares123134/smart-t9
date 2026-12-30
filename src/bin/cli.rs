@@ -618,11 +618,84 @@ fn cmd_test(args: &[String]) {
     assert!(win_hook::game_chat_allows(true, false, false, false, 90, 8.0));   // clean chat tap + visible cursor
     assert!(win_hook::game_chat_allows(true, false, true, false, 280, 4.5));   // I-beam cursor over chat box
 
+    // G. Optional layout auto-fix (`ghbdtn -> привет`, `руддщ -> hello`), OFF by default.
+    assert!(!cfg.autofix_layout, "autofix_layout MUST default to false");
+    assert!(analyze_word("ghbdtn", &make_gaps("ghbdtn", 160), &cfg, &model, &user, &timing).correction.is_none());
+
+    let mut cfg_lay = cfg.clone();
+    cfg_lay.autofix_layout = true;
+    let layout_cases: &[(&str, &str)] = &[
+        ("ghbdtn", "привет"),
+        ("Ghbdtn", "Привет"),
+        ("GHBDTN", "ПРИВЕТ"),
+        ("[jhjij", "хорошо"),
+        ("'nj", "это"),
+        ("rfr", "как"),
+        ("ltkf", "дела"),
+        ("gjxtve", "почему"),
+        ("xnj", "что"),
+        ("fuf", "ага"),
+        ("ljv", "дом"),
+        ("vjq", "мой"),
+        ("rnj", "кто"),
+        ("ytn", "нет"),
+        ("vjcrdf", "москва"),
+        ("gfhjkm", "пароль"),
+        ("gthtl", "перед"),
+        ("руддщ", "hello"),
+        ("Руддщ", "Hello"),
+        ("цщкдв", "world"),
+        ("еуые", "test"),
+        ("гзвфеу", "update"),
+        ("ыгзук", "super"),
+        ("зкщоусе", "project"),
+        // MUST KEEP (real words, slang, dev acronyms, contractions)
+        ("hello", "hello"),
+        ("rust", "rust"),
+        ("github", "github"),
+        ("commit", "commit"),
+        ("config", "config"),
+        ("git", "git"),
+        ("vim", "vim"),
+        ("npm", "npm"),
+        ("exe", "exe"),
+        ("dll", "dll"),
+        ("png", "png"),
+        ("api", "api"),
+        ("sdk", "sdk"),
+        ("fps", "fps"),
+        ("idk", "idk"),
+        ("btw", "btw"),
+        ("tbh", "tbh"),
+        ("brb", "brb"),
+        ("afk", "afk"),
+        ("cpu", "cpu"),
+        ("gpu", "gpu"),
+        ("ram", "ram"),
+        ("rgb", "rgb"),
+        ("don't", "don't"),
+        ("привет", "привет"),
+        ("как", "как"),
+        ("дела", "дела"),
+        ("вайб", "вайб"),
+    ];
+    let mut lay_fail = 0usize;
+    for &(inp, exp) in layout_cases {
+        let r = analyze_word(inp, &make_gaps(inp, 160), &cfg_lay, &model, &user, &timing);
+        let got = r.correction.as_ref().map(|c| c.fixed.as_str()).unwrap_or(inp);
+        if got != exp {
+            lay_fail += 1;
+            println!("FAIL [layout] '{inp}' -> got='{got}' expected='{exp}' (score={:.2}, skip={:?})", r.typed_score, r.skipped_reason);
+        }
+    }
+
     println!(
-        "\nResult: {}/{} passed ({} failed) | load={:.1}ms | RAM={:.2} MB | undo-iso=OK | healthy-aging=OK | wrap=OK | laugh-guard=OK | chatter-adapt={}->{}ms | persist=OK | updater=OK | game-chat-gate=OK",
+        "\nResult: {}/{} passed ({} failed) | layout={}/{} | load={:.1}ms | RAM={:.2} MB | undo-iso=OK | healthy-aging=OK | wrap=OK | laugh-guard=OK | chatter-adapt={}->{}ms | persist=OK | updater=OK | game-chat-gate=OK",
         pass,
         cases.len(),
         fail,
+        layout_cases.len() - lay_fail,
+        layout_cases.len(),
         load_ms,
         win_hook::current_working_set_mb(),
         before_ms,

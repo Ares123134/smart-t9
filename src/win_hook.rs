@@ -15,7 +15,7 @@ use crate::adaptive::{write_bytes_atomic, KeyTimingTracker, UserProfile};
 use crate::config::Config;
 use crate::engine::{analyze_word, EditKind};
 use crate::install;
-use crate::layout::{detect_script, normalize_char, Script};
+use crate::layout::{classify_char, detect_script, is_en_layout_punct, normalize_char, Script};
 use crate::model::LanguageModel;
 use crate::updater::{self, UpdateInfo, CURRENT_VERSION};
 use std::ffi::OsStr;
@@ -38,10 +38,11 @@ use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, SendInput, ToUnicodeEx, INPUT, INPUT_0, INPUT_KEYBOARD,
-    KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_HOME, VK_INSERT, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
-    VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, SendInput, ToUnicodeEx, INPUT, INPUT_0,
+    INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU,
+    VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
@@ -56,9 +57,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, ICONINFO, IDC_IBEAM, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
     LR_DEFAULTCOLOR, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -76,6 +77,7 @@ const ID_UNINSTALL: usize = 1011;
 const ID_CHECK_UPDATES: usize = 1012;
 const ID_APPLY_UPDATE: usize = 1013;
 const ID_TOGGLE_GAME_CHAT: usize = 1014;
+const ID_TOGGLE_LAYOUT: usize = 1015;
 
 const OUR_EXTRA_INFO: usize = 0x5354_3956_324D_4147; // "ST9V2MAG"
 
@@ -109,6 +111,7 @@ struct UndoRecord {
     delim: Delim,
     hwnd: isize,
     removed_vks_gaps: Vec<(u8, u32)>,
+    revert_layout_to: Option<Script>,
 }
 
 impl LiveWord {
@@ -160,6 +163,7 @@ struct AppState {
 
     enabled: AtomicBool,
     autocorrect: AtomicBool,
+    autofix_layout: AtomicBool,
     hard_block: AtomicBool,
     chatter_block_space: AtomicBool,
     fullscreen_bypass: AtomicBool,
@@ -539,6 +543,27 @@ fn send_replace_sync(backspaces: usize, text: &str, delim: &Delim) -> bool {
     sent == expected
 }
 
+unsafe fn switch_window_layout(hwnd: HWND, target: Script) {
+    let target_lang: u16 = match target {
+        Script::Cyrillic => 0x19, // LANG_RUSSIAN
+        Script::Latin => 0x09,    // LANG_ENGLISH
+        Script::Other => return,
+    };
+    let count = GetKeyboardLayoutList(0, null_mut());
+    if count <= 0 || count > 32 {
+        return;
+    }
+    let mut list = vec![null_mut(); count as usize];
+    let got = GetKeyboardLayoutList(count, list.as_mut_ptr());
+    for hkl in list.into_iter().take(got.max(0) as usize) {
+        let lang_id = (hkl as usize & 0xFFFF) as u16;
+        if (lang_id & 0x03FF) == target_lang {
+            PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl as isize);
+            return;
+        }
+    }
+}
+
 fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode: bool, ev_time_ms: u32) -> bool {
     let hval = hwnd as isize;
     let (original, vks, gaps, dirty, had_overlap, mut max_hold_ms) = {
@@ -638,6 +663,21 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
             );
         }
 
+        let revert_layout_to = if corr.kind == EditKind::LayoutSwap {
+            let fixed_chars: Vec<char> = corr.fixed.chars().collect();
+            let target_script = detect_script(&fixed_chars);
+            unsafe {
+                switch_window_layout(hwnd, target_script);
+            }
+            match target_script {
+                Script::Cyrillic => Some(Script::Latin),
+                Script::Latin => Some(Script::Cyrillic),
+                Script::Other => None,
+            }
+        } else {
+            None
+        };
+
         // CRITICAL v2 FIX: NEVER record Undo on Enter (in chat apps the message is already sent!).
         if cfg_snapshot.undo_enabled && !matches!(delim, Delim::Return) {
             if let Ok(mut w) = app.word.lock() {
@@ -647,6 +687,7 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
                     delim: delim.clone(),
                     hwnd: hval,
                     removed_vks_gaps,
+                    revert_layout_to,
                 });
             }
         } else if let Ok(mut w) = app.word.lock() {
@@ -815,6 +856,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if !send_replace_sync(bs, &u.original, &u.delim) {
                 return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
             }
+            if let Some(orig_script) = u.revert_layout_to {
+                switch_window_layout(hwnd, orig_script);
+            }
             return 1;
         }
         return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
@@ -856,6 +900,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
     };
 
+    let allow_layout_punct = app.autofix_layout.load(Ordering::Relaxed) && is_en_layout_punct(ch);
     if ch.is_alphabetic() {
         if let Ok(mut w) = app.word.lock() {
             w.last_fix = None;
@@ -867,6 +912,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 w.vks.push(vk);
                 w.gaps_ms.push(dec.gap_ms.unwrap_or(999));
             } else {
+                w.dirty = true;
+            }
+        }
+    } else if allow_layout_punct {
+        if let Ok(mut w) = app.word.lock() {
+            let no_cyr = w.chars.iter().all(|&c| classify_char(c) != Script::Cyrillic);
+            if no_cyr && w.chars.len() < 40 {
+                w.last_fix = None;
+                w.chars.push(ch);
+                w.vks.push(vk);
+                w.gaps_ms.push(dec.gap_ms.unwrap_or(999));
+            } else {
+                w.last_fix = None;
                 w.dirty = true;
             }
         }
@@ -1206,6 +1264,7 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
     }
     let active = app.enabled.load(Ordering::Relaxed);
     let typos = app.autocorrect.load(Ordering::Relaxed);
+    let layout_fix = app.autofix_layout.load(Ordering::Relaxed);
     let hard = app.hard_block.load(Ordering::Relaxed);
     let game_chat = app.smart_game_chat.load(Ordering::Relaxed);
     let autostart = install::autostart_enabled();
@@ -1237,6 +1296,8 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
     if !sub.is_null() {
         let l_ty = wide("Исправлять опечатки");
         AppendMenuW(sub, MF_STRING | if typos { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_TYPOS, l_ty.as_ptr());
+        let l_lf = wide("Исправлять раскладку (бета)");
+        AppendMenuW(sub, MF_STRING | if layout_fix { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_LAYOUT, l_lf.as_ptr());
         let l_hb = wide("Убирать двойные нажатия");
         AppendMenuW(sub, MF_STRING | if hard { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_HARD_BLOCK, l_hb.as_ptr());
         let l_gc = wide("Чат в играх (эксперимент)");
@@ -1281,6 +1342,14 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
             }
             persist_config_async(app);
         }
+        ID_TOGGLE_LAYOUT => {
+            let next = !app.autofix_layout.load(Ordering::Relaxed);
+            app.autofix_layout.store(next, Ordering::Relaxed);
+            if let Ok(mut c) = app.config.lock() {
+                c.autofix_layout = next;
+            }
+            persist_config_async(app);
+        }
         ID_TOGGLE_HARD_BLOCK => {
             let next = !app.hard_block.load(Ordering::Relaxed);
             app.hard_block.store(next, Ordering::Relaxed);
@@ -1307,6 +1376,7 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
             let new_cfg = Config::load_or_create(&app.config_path);
             app.enabled.store(new_cfg.enabled, Ordering::Relaxed);
             app.autocorrect.store(new_cfg.autocorrect_typos, Ordering::Relaxed);
+            app.autofix_layout.store(new_cfg.autofix_layout, Ordering::Relaxed);
             app.hard_block.store(new_cfg.chatter_hard_block, Ordering::Relaxed);
             app.chatter_block_space.store(new_cfg.chatter_block_space, Ordering::Relaxed);
             app.fullscreen_bypass.store(new_cfg.fullscreen_bypass, Ordering::Relaxed);
@@ -1432,6 +1502,7 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         timing,
         enabled: AtomicBool::new(cfg.enabled),
         autocorrect: AtomicBool::new(cfg.autocorrect_typos),
+        autofix_layout: AtomicBool::new(cfg.autofix_layout),
         hard_block: AtomicBool::new(cfg.chatter_hard_block),
         chatter_block_space: AtomicBool::new(cfg.chatter_block_space),
         fullscreen_bypass: AtomicBool::new(cfg.fullscreen_bypass),
@@ -1460,7 +1531,7 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
     let _ = APP.set(app.clone());
 
     // Background thread handles fullscreen polling (2s), off-lock snapshot saving (30s),
-    // periodic anonymous update checks (~16s after launch, then every ~8h), and config writes.
+    // periodic anonymous update checks (~16s after launch, then every ~1h), and config writes.
     let saver_app = app.clone();
     let saver_handle = thread::Builder::new()
         .name("smart-t9-saver".into())
@@ -1497,7 +1568,7 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
                             let due = if !initial_update_checked {
                                 update_ticks >= 8 // ~16s after startup
                             } else {
-                                update_ticks >= 14_400 // ~8h
+                                update_ticks >= 1_800 // ~1h
                             };
                             if due {
                                 initial_update_checked = true;

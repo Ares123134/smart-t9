@@ -15,7 +15,7 @@ use crate::adaptive::{KeyTimingTracker, UserProfile};
 use crate::config::Config;
 use crate::layout::{
     detect_case, detect_script, fill_adjacent_keys, normalize_char, phonetic_confusions,
-    preserve_yo_case, vowel_alt, Script, WordCase,
+    preserve_yo_case, try_map_layout, vowel_alt, Script, WordCase,
 };
 use crate::model::LanguageModel;
 
@@ -31,6 +31,7 @@ pub enum EditKind {
     PhoneticSub,
     Insert,
     Vowel2,
+    LayoutSwap,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +93,20 @@ pub fn analyze_word(
 
     let script = detect_script(chars);
     if script == Script::Other {
+        // Optional layout swap for QWERTY tokens containing `[`, `]`, `'`, `` ` `` (e.g. `[jhjij` -> `хорошо`).
+        if cfg.autofix_layout && len >= 3 {
+            if let Some(corr) = try_layout_swap(original, chars, -99.0, false, cfg, model, user) {
+                return AnalysisResult {
+                    typed_score: -99.0,
+                    typed_known: false,
+                    typed_has_uni: false,
+                    typed_is_morph: false,
+                    typed_char_lp: -99.0,
+                    correction: Some(corr),
+                    skipped_reason: None,
+                };
+            }
+        }
         return skip("non_alpha_or_mixed_script");
     }
 
@@ -195,6 +210,21 @@ pub fn analyze_word(
         };
     }
 
+    // Optional automatic keyboard-layout swap (`ghbdtn -> привет`, `руддщ -> hello`), OFF by default.
+    if cfg.autofix_layout && !typed_known && len >= 3 && typed_score < -15.0 {
+        if let Some(corr) = try_layout_swap(original, chars, typed_score, typed_known, cfg, model, user) {
+            return AnalysisResult {
+                typed_score,
+                typed_known,
+                typed_has_uni,
+                typed_is_morph,
+                typed_char_lp,
+                correction: Some(corr),
+                skipped_reason: None,
+            };
+        }
+    }
+
     let is_short = len <= cfg.short_word_guard_len;
     let typed_uni_lp = typed_uni_opt.unwrap_or(-99.0);
     let mut best: Option<BestCand> = None;
@@ -272,6 +302,7 @@ pub fn analyze_word(
                     return;
                 }
             }
+            EditKind::LayoutSwap => return,
         }
 
         // CRITICAL v2 FIX: apply `channel_prior` BEFORE checking the threshold!
@@ -290,6 +321,7 @@ pub fn analyze_word(
             EditKind::PhoneticSub => cfg.min_gain_phonetic,
             EditKind::Insert => cfg.min_gain_insert,
             EditKind::Vowel2 => cfg.min_gain_vowel2,
+            EditKind::LayoutSwap => 8.0,
         };
         let threshold = if is_short && len > 2 && !matches!(kind, EditKind::DoubleCollapse | EditKind::MultiCollapse) {
             base_threshold + 2.5
@@ -685,6 +717,51 @@ fn is_expressive_mash(norm: &[char]) -> bool {
         }
     }
     false
+}
+
+fn try_layout_swap(
+    original: &str,
+    chars: &[char],
+    typed_score: f32,
+    typed_known: bool,
+    cfg: &Config,
+    model: &LanguageModel,
+    user: &UserProfile,
+) -> Option<Correction> {
+    if typed_known || chars.len() < 3 {
+        return None;
+    }
+    let mut raw_norm = [0 as char; MAX_WORD];
+    for (i, &c) in chars.iter().enumerate() {
+        raw_norm[i] = normalize_char(c);
+    }
+    if user.is_undo_protected(&raw_norm[..chars.len()]) {
+        return None;
+    }
+    let mut mapped_raw = [0 as char; MAX_WORD];
+    let mut mapped_norm = [0 as char; MAX_WORD];
+    let (target_script, mlen) = try_map_layout(chars, &mut mapped_raw, &mut mapped_norm)?;
+    let (cand_score, cand_uni_opt, _) = model.score_word(&mapped_norm[..mlen], target_script, cfg.unigram_weight);
+    let cand_uni_lp = cand_uni_opt?;
+    let min_uni = if mlen == 3 { -9.5 } else { -13.5 };
+    if cand_uni_lp < min_uni {
+        return None;
+    }
+    let gain = cand_score - typed_score;
+    if gain < 8.0 {
+        return None;
+    }
+    let fixed: String = mapped_raw[..mlen].iter().collect();
+    Some(Correction {
+        original: original.to_string(),
+        fixed,
+        kind: EditKind::LayoutSwap,
+        typed_score,
+        best_score: cand_score,
+        posterior_gain: gain,
+        timing_bonus: 0.0,
+        removed_indices: Vec::new(),
+    })
 }
 
 fn skip(reason: &'static str) -> AnalysisResult {

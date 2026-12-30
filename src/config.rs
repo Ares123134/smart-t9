@@ -20,6 +20,8 @@ pub struct Config {
     pub undo_enabled: bool,
     /// Auto-bypass hooks during fullscreen games/apps (`SHQueryUserNotificationState`).
     pub fullscreen_bypass: bool,
+    /// Off by default: detects mistyped keyboard layout (`ghbdtn -> привет`, `руддщ -> hello`).
+    pub autofix_layout: bool,
     /// Off by default to avoid `WH_MOUSE_LL` overhead on 1000-8000 Hz gaming mice.
     pub mouse_hook: bool,
     /// Experimental zero-injection game-chat gate inside non-excluded fullscreen games
@@ -60,6 +62,7 @@ impl Default for Config {
             chatter_block_space: false,
             undo_enabled: true,
             fullscreen_bypass: true,
+            autofix_layout: false,
             mouse_hook: false,
             smart_game_chat: false,
             check_updates: true,
@@ -143,6 +146,7 @@ impl Config {
                 "chatter_block_space" => if let Some(b) = parse_bool(val) { self.chatter_block_space = b; },
                 "undo_enabled" => if let Some(b) = parse_bool(val) { self.undo_enabled = b; },
                 "fullscreen_bypass" => if let Some(b) = parse_bool(val) { self.fullscreen_bypass = b; },
+                "autofix_layout" => if let Some(b) = parse_bool(val) { self.autofix_layout = b; },
                 "mouse_hook" => if let Some(b) = parse_bool(val) { self.mouse_hook = b; },
                 "smart_game_chat" => if let Some(b) = parse_bool(val) { self.smart_game_chat = b; },
                 "check_updates" => if let Some(b) = parse_bool(val) { self.check_updates = b; },
@@ -174,11 +178,12 @@ impl Config {
 
     pub fn render_ini(&self) -> String {
         format!(
-"# smart-t9 v0.4.1 configuration
+"# smart-t9 v0.4.2 configuration
 # Hotkey pause/resume: Ctrl+Alt+P
 
 enabled = {}
 autocorrect_typos = {}
+autofix_layout = {}
 chatter_hard_block = {}
 
 # Adaptive per-key debounce (milliseconds, hardware kb.time)
@@ -211,6 +216,7 @@ excluded_processes = {}
 ",
             self.enabled,
             self.autocorrect_typos,
+            self.autofix_layout,
             self.chatter_hard_block,
             self.chatter_initial_ms,
             self.chatter_max_block_ms,

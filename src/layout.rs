@@ -247,3 +247,88 @@ pub fn preserve_yo_case(typed: &[char], fixed_norm: &[char], case: WordCase) -> 
     }
     apply_case(&fixed[..flen], case)
 }
+
+/// Returns `true` for ASCII punctuation keys that produce Cyrillic letters on ЙЦУКЕН
+/// (excluding `,`, `.`, `;`, `:`, `"` so normal sentence punctuation never merges with words).
+#[inline]
+pub fn is_en_layout_punct(c: char) -> bool {
+    matches!(c, '[' | ']' | '{' | '}' | '\'' | '`' | '~')
+}
+
+/// Map a single physical QWERTY key character to its ЙЦУКЕН counterpart.
+pub fn map_en_to_ru_char(c: char) -> Option<char> {
+    let mapped = match c {
+        '`' => 'ё', '~' => 'Ё',
+        'q' => 'й', 'Q' => 'Й', 'w' => 'ц', 'W' => 'Ц', 'e' => 'у', 'E' => 'У',
+        'r' => 'к', 'R' => 'К', 't' => 'е', 'T' => 'Е', 'y' => 'н', 'Y' => 'Н',
+        'u' => 'г', 'U' => 'Г', 'i' => 'ш', 'I' => 'Ш', 'o' => 'щ', 'O' => 'Щ',
+        'p' => 'з', 'P' => 'З', '[' => 'х', '{' => 'Х', ']' => 'ъ', '}' => 'Ъ',
+        'a' => 'ф', 'A' => 'Ф', 's' => 'ы', 'S' => 'Ы', 'd' => 'в', 'D' => 'В',
+        'f' => 'а', 'F' => 'А', 'g' => 'п', 'G' => 'П', 'h' => 'р', 'H' => 'Р',
+        'j' => 'о', 'J' => 'О', 'k' => 'л', 'K' => 'Л', 'l' => 'д', 'L' => 'Д',
+        ';' => 'ж', ':' => 'Ж', '\'' => 'э', '"' => 'Э',
+        'z' => 'я', 'Z' => 'Я', 'x' => 'ч', 'X' => 'Ч', 'c' => 'с', 'C' => 'С',
+        'v' => 'м', 'V' => 'М', 'b' => 'и', 'B' => 'И', 'n' => 'т', 'N' => 'Т',
+        'm' => 'ь', 'M' => 'Ь', ',' => 'б', '<' => 'Б', '.' => 'ю', '>' => 'Ю',
+        _ => return None,
+    };
+    Some(mapped)
+}
+
+/// Map a single physical ЙЦУКЕН letter to its QWERTY counterpart.
+pub fn map_ru_to_en_char(c: char) -> Option<char> {
+    let lc = c.to_lowercase().next().unwrap_or(c);
+    let upper = c.is_uppercase();
+    let base = match lc {
+        'ё' => '`',
+        'й' => 'q', 'ц' => 'w', 'у' => 'e', 'к' => 'r', 'е' => 't', 'н' => 'y',
+        'г' => 'u', 'ш' => 'i', 'щ' => 'o', 'з' => 'p', 'х' => '[', 'ъ' => ']',
+        'ф' => 'a', 'ы' => 's', 'в' => 'd', 'а' => 'f', 'п' => 'g', 'р' => 'h',
+        'о' => 'j', 'л' => 'k', 'д' => 'l', 'ж' => ';', 'э' => '\'',
+        'я' => 'z', 'ч' => 'x', 'с' => 'c', 'м' => 'v', 'и' => 'b', 'т' => 'n',
+        'ь' => 'm', 'б' => ',', 'ю' => '.',
+        _ => return None,
+    };
+    if upper && base.is_ascii_alphabetic() {
+        Some(base.to_ascii_uppercase())
+    } else {
+        Some(base)
+    }
+}
+
+/// Try converting a mistyped-layout token (`ghbdtn` -> `привет`, `[jhjij` -> `хорошо`, `руддщ` -> `hello`).
+/// Returns `(target_script, raw_mapped_chars, norm_mapped_chars, len)` inside fixed stack buffers.
+pub fn try_map_layout(
+    chars: &[char],
+    raw_out: &mut [char; 40],
+    norm_out: &mut [char; 40],
+) -> Option<(Script, usize)> {
+    let len = chars.len();
+    if !(3..=40).contains(&len) {
+        return None;
+    }
+    let has_ascii_alpha = chars.iter().any(|c| c.is_ascii_alphabetic());
+    let has_cyr = chars.iter().any(|c| classify_char(*c) == Script::Cyrillic);
+
+    if has_ascii_alpha && !has_cyr {
+        for (i, &c) in chars.iter().enumerate() {
+            let m = map_en_to_ru_char(c)?;
+            raw_out[i] = m;
+            norm_out[i] = normalize_char(m);
+        }
+        // Reject mapped strings containing punctuation (e.g. non-letters).
+        if norm_out[..len].iter().all(|c| classify_char(*c) == Script::Cyrillic) {
+            return Some((Script::Cyrillic, len));
+        }
+    } else if has_cyr && !has_ascii_alpha {
+        for (i, &c) in chars.iter().enumerate() {
+            let m = map_ru_to_en_char(c)?;
+            raw_out[i] = m;
+            norm_out[i] = m.to_ascii_lowercase();
+        }
+        if norm_out[..len].iter().all(|c| c.is_ascii_lowercase()) {
+            return Some((Script::Latin, len));
+        }
+    }
+    None
+}
