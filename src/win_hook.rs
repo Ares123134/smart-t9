@@ -56,17 +56,18 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, GetClassNameW, GetClipCursor, GetCursorInfo,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CURSORINFO, CURSOR_SHOWING,
-    DI_NORMAL, GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_IBEAM, IMAGE_ICON,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadImageW, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CURSORINFO,
+    CURSOR_SHOWING, DI_NORMAL, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, HWND_TOPMOST, ICONINFO,
+    IDC_ARROW, IDC_IBEAM, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR, MB_ICONINFORMATION, MB_OK,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -163,7 +164,7 @@ struct UndoRecord {
     delim: Delim,
     hwnd: isize,
     removed_vks_gaps: Vec<(u8, u32)>,
-    revert_layout_to: Option<Script>,
+    revert_hkl: Option<isize>,
 }
 
 impl LiveWord {
@@ -469,6 +470,18 @@ fn mouse_clicked_since_last() -> bool {
     }
 }
 
+/// Return the actual focused child window (falling back to foreground `hwnd`) and its thread ID.
+unsafe fn focused_window_and_tid(fg_hwnd: HWND) -> (HWND, u32) {
+    let mut gui: GUITHREADINFO = std::mem::zeroed();
+    gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let fg_tid = GetWindowThreadProcessId(fg_hwnd, null_mut());
+    if GetGUIThreadInfo(fg_tid, &mut gui) != 0 && !gui.hwndFocus.is_null() {
+        let focus_tid = GetWindowThreadProcessId(gui.hwndFocus, null_mut());
+        return (gui.hwndFocus, if focus_tid != 0 { focus_tid } else { fg_tid });
+    }
+    (fg_hwnd, fg_tid)
+}
+
 fn translate_vk(vk: u32, scan: u32, hwnd: HWND) -> Option<char> {
     unsafe {
         let mut state = [0u8; 256];
@@ -484,7 +497,7 @@ fn translate_vk(vk: u32, scan: u32, hwnd: HWND) -> Option<char> {
         if (GetKeyState(VK_CAPITAL as i32) & 1) != 0 {
             state[VK_CAPITAL as usize] = 0x01;
         }
-        let tid = GetWindowThreadProcessId(hwnd, null_mut());
+        let (_, tid) = focused_window_and_tid(hwnd);
         let hkl = GetKeyboardLayout(tid);
         let mut out = [0u16; 4];
         let n = ToUnicodeEx(vk, scan, state.as_ptr(), out.as_mut_ptr(), out.len() as i32, 4, hkl);
@@ -605,25 +618,34 @@ fn send_replace_sync(backspaces: usize, text: &str, delim: &Delim) -> bool {
     sent == expected
 }
 
-unsafe fn switch_window_layout(hwnd: HWND, target: Script) {
+/// Switch the focused window's input layout to `target` and return the previous `HKL`
+/// if a layout change request was actually posted (so undo restores the exact original HKL).
+unsafe fn switch_window_layout(fg_hwnd: HWND, target: Script) -> Option<isize> {
     let target_lang: u16 = match target {
         Script::Cyrillic => 0x19, // LANG_RUSSIAN
         Script::Latin => 0x09,    // LANG_ENGLISH
-        Script::Other => return,
+        Script::Other => return None,
     };
+    let (target_hwnd, tid) = focused_window_and_tid(fg_hwnd);
+    let cur_hkl = GetKeyboardLayout(tid);
+    let cur_primary = ((cur_hkl as usize & 0xFFFF) as u16) & 0x03FF;
+    if cur_primary == target_lang {
+        return None;
+    }
     let count = GetKeyboardLayoutList(0, null_mut());
     if count <= 0 || count > 32 {
-        return;
+        return None;
     }
     let mut list = vec![null_mut(); count as usize];
     let got = GetKeyboardLayoutList(count, list.as_mut_ptr());
     for hkl in list.into_iter().take(got.max(0) as usize) {
         let lang_id = (hkl as usize & 0xFFFF) as u16;
         if (lang_id & 0x03FF) == target_lang {
-            PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl as isize);
-            return;
+            let posted = PostMessageW(target_hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl as isize);
+            return if posted != 0 { Some(cur_hkl as isize) } else { None };
         }
     }
+    None
 }
 
 fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode: bool, ev_time_ms: u32) -> bool {
@@ -777,15 +799,8 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
             );
         }
 
-        let revert_layout_to = if let Some(target_script) = target_layout_script {
-            unsafe {
-                switch_window_layout(hwnd, target_script);
-            }
-            match target_script {
-                Script::Cyrillic => Some(Script::Latin),
-                Script::Latin => Some(Script::Cyrillic),
-                Script::Other => None,
-            }
+        let revert_hkl = if let Some(target_script) = target_layout_script {
+            unsafe { switch_window_layout(hwnd, target_script) }
         } else {
             None
         };
@@ -805,7 +820,7 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
                     delim: delim.clone(),
                     hwnd: hval,
                     removed_vks_gaps,
-                    revert_layout_to,
+                    revert_hkl,
                 });
             }
         } else if let Ok(mut w) = app.word.lock() {
@@ -937,12 +952,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
     if focus_changed {
         app.timing.clear_down_states();
+    } else if clicked {
+        app.timing.reset_last_pressed();
     }
 
     let ctrl = key_down(VK_CONTROL) || key_down(VK_LCONTROL) || key_down(VK_RCONTROL);
     let alt = key_down(VK_MENU) || key_down(VK_LMENU) || key_down(VK_RMENU);
     let win = key_down(VK_LWIN) || key_down(VK_RWIN);
     if ctrl || alt || win || (vk as u16 == VK_INSERT && key_down(VK_SHIFT)) {
+        app.timing.reset_last_pressed();
         if let Ok(mut w) = app.word.lock() {
             w.clear_all();
         }
@@ -953,6 +971,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         vk as u16,
         VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_TAB | VK_ESCAPE | VK_DELETE
     ) {
+        app.timing.reset_last_pressed();
         if let Ok(mut w) = app.word.lock() {
             w.clear_all();
         }
@@ -961,6 +980,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
     if vk as u16 == VK_BACK {
         app.timing.on_backspace(ev_time_ms);
+        app.timing.reset_last_pressed();
         let undo_opt = {
             let Ok(mut w) = app.word.lock() else {
                 return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
@@ -996,8 +1016,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if !send_replace_sync(bs, &u.original, &u.delim) {
                 return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
             }
-            if let Some(orig_script) = u.revert_layout_to {
-                switch_window_layout(hwnd, orig_script);
+            if let Some(orig_hkl) = u.revert_hkl {
+                let (target_hwnd, _) = focused_window_and_tid(hwnd);
+                PostMessageW(target_hwnd, WM_INPUTLANGCHANGEREQUEST, 0, orig_hkl);
             }
             return 1;
         }
@@ -1037,6 +1058,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     let Some(ch) = translate_vk(vk_u32, kb.scanCode, hwnd) else {
+        if let Ok(mut w) = app.word.lock() {
+            w.last_fix = None;
+            w.prev_shorts.clear();
+            if !w.chars.is_empty() {
+                w.dirty = true;
+            }
+        }
         return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
     };
 

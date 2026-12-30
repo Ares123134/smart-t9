@@ -90,8 +90,34 @@ pub fn analyze_word(
     let script = detect_script(chars);
     if script == Script::Other {
         if cfg.autofix_layout {
+            // Check if peeling surrounding quotes / trailing sentence punctuation leaves an
+            // already-known English word (`it.`, `he,`, `dc.`, `re,`, `hello,`, `world.`) —
+            // never layout-swap real English words into Russian!
+            let mut lead = 0usize;
+            while lead < len && matches!(chars[lead], '"' | '\'') {
+                lead += 1;
+            }
+            let mut stem_end = len;
+            while stem_end > lead && is_trailing_sentence_punct(chars[stem_end - 1]) {
+                stem_end -= 1;
+            }
+            let stem_is_known_en = if stem_end > lead && stem_end < len {
+                let slice = &chars[lead..stem_end];
+                if detect_script(slice) == Script::Latin {
+                    let mut ln = [0 as char; MAX_WORD];
+                    for (i, &c) in slice.iter().enumerate() {
+                        ln[i] = normalize_char(c);
+                    }
+                    model.lookup_word_logp(&ln[..slice.len()], Script::Latin).is_some()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
             // 1. Full-token layout swap (covers `,kz` -> `бля`, `t,fk` -> `ебал`, `pyf.` -> `знаю`, `nj;t` -> `тоже`).
-            if len >= 3 {
+            if !stem_is_known_en && len >= 3 {
                 if let Some(corr) = try_layout_swap(original, chars, -99.0, None, false, cfg, model, user) {
                     return AnalysisResult {
                         typed_score: -99.0,
@@ -104,20 +130,19 @@ pub fn analyze_word(
                     };
                 }
             }
-            // 2. If full token wasn't a layout word, peel trailing sentence punctuation
-            //    so normal `helloo,` / `becuase.` / `ghbdtn,` still fix cleanly while `config.ini` skips.
-            let mut stem_len = len;
-            while stem_len > 0 && is_trailing_sentence_punct(chars[stem_len - 1]) {
-                stem_len -= 1;
-            }
-            if stem_len < len && stem_len >= 2 {
-                let stem_str: String = chars[..stem_len].iter().collect();
-                let suffix: String = chars[stem_len..len].iter().collect();
-                let stem_gaps = &char_gaps_ms[..char_gaps_ms.len().min(stem_len)];
+            // 2. Peel surrounding quotes / trailing sentence punctuation so normal
+            //    `helloo,` / `becuase.` / `"helloo"` / `ghbdtn,` still fix cleanly while `config.ini` skips.
+            if (lead > 0 || stem_end < len) && stem_end.saturating_sub(lead) >= 2 {
+                let prefix: String = chars[..lead].iter().collect();
+                let stem_str: String = chars[lead..stem_end].iter().collect();
+                let suffix: String = chars[stem_end..len].iter().collect();
+                let g_end = char_gaps_ms.len().min(stem_end);
+                let g_start = lead.min(g_end);
+                let stem_gaps = &char_gaps_ms[g_start..g_end];
                 let mut sub = analyze_word(&stem_str, stem_gaps, cfg, model, user, timing);
                 if let Some(ref mut corr) = sub.correction {
                     corr.original = original.to_string();
-                    corr.fixed.push_str(&suffix);
+                    corr.fixed = format!("{prefix}{}{suffix}", corr.fixed);
                     return sub;
                 }
             }
@@ -241,7 +266,6 @@ pub fn analyze_word(
     }
 
     let is_short = len <= cfg.short_word_guard_len;
-    let typed_uni_lp = typed_uni_opt.unwrap_or(-99.0);
     let mut best: Option<BestCand> = None;
 
     let consider = |best: &mut Option<BestCand>,
@@ -260,6 +284,10 @@ pub fn analyze_word(
 
         match kind {
             EditKind::DoubleCollapse | EditKind::MultiCollapse => {
+                // Don't collapse 2-letter tokens (`ыы`, `аа`) into 1-letter words without fast bounce timing.
+                if len == 2 && timing_bonus < 0.8 {
+                    return;
+                }
                 // Unknown target (`киллаура`, `фуллстек`, `спрее -> спре`): require fast timing
                 // AND either an extreme bounce (< ~40 ms) or clearly broken char transitions (`ттрее`).
                 if !cand_has_uni
@@ -283,10 +311,9 @@ pub fn analyze_word(
                     return;
                 }
                 if len == 2 {
-                    // Ultra-strict 2-letter guard: only fix structurally impossible starts (`ьы -> ты`)
-                    // or unknown/ultra-rare junk toward top-frequency words (`>= -7.0`) with a huge gap.
-                    let typed_suspicious = invalid_ru_start || !typed_known || typed_uni_lp < -13.5;
-                    if !typed_suspicious || cand_uni_lp < -7.0 || (cand_score - typed_score) < 8.0 {
+                    // Only fix structurally impossible Russian starts (`ьы -> ты`, `ьо -> то`, `ьи -> ли`).
+                    // Never rewrite valid 2-letter acronyms/slang (`тг`, `дм`, `зп`, `тз`, `gl`, `ux`, `js`, `hd`).
+                    if !invalid_ru_start || cand_uni_lp < -7.5 || (cand_score - typed_score) < 8.0 {
                         return;
                     }
                 } else {
@@ -351,6 +378,27 @@ pub fn analyze_word(
 
         if posterior_gain < threshold {
             return;
+        }
+        // Guard plausible unknown slang/inflections (`багов`, `багом`, `багах`, `краша`, `видос`,
+        // `скила`, `дропа`, `форка`, `винде`, `вебка`, `аватарка`, `залутал`, `кикнуть`, `саппорт`,
+        // `билда`, `тикет`) against being replaced by unrelated rarer dictionary words.
+        if len >= 3 && !matches!(kind, EditKind::DoubleCollapse | EditKind::MultiCollapse) {
+            let typed_per_ch = typed_char_lp / len as f32;
+            let cand_per_ch = cand_char_lp / cand.len().max(1) as f32;
+            let delta_char = cand_char_lp - typed_char_lp;
+            if kind == EditKind::Delete && cand_uni_lp < -6.5 && posterior_gain < 16.0 {
+                return;
+            }
+            if cand_uni_lp < -10.0 && typed_per_ch >= -5.5 {
+                let clear_phonetic = matches!(kind, EditKind::PhoneticSub | EditKind::Vowel2)
+                    && cand_uni_lp >= -12.5
+                    && cand_per_ch >= -2.1
+                    && delta_char >= 6.5;
+                let long_phonetic_slang = kind == EditKind::PhoneticSub && len >= 8 && posterior_gain >= 12.0;
+                if !clear_phonetic && !long_phonetic_slang && posterior_gain < 18.0 {
+                    return;
+                }
+            }
         }
         let replace = match best {
             None => true,
@@ -478,30 +526,19 @@ pub fn analyze_word(
         }
     }
 
-    // 2b. 2-letter recovery for impossible `ь`/`ъ` starts or unknown/ultra-rare tokens.
-    if cfg.autocorrect_typos && len == 2 && (invalid_ru_start || !typed_known || typed_uni_lp < -13.5) {
+    // 2b. Targeted 2-letter recovery strictly for impossible `ь`/`ъ` starts (`ьы -> ты`, `ьо -> то`, `ьи -> ли`).
+    if cfg.autocorrect_typos && len == 2 && invalid_ru_start {
         let alphabet = model.alphabet_for(script);
         tmp[..2].copy_from_slice(norm);
-        if norm[0] != norm[1] {
-            tmp.swap(0, 1);
-            if model.lookup_word_logp(&tmp[..2], script).is_some() {
-                consider(&mut best, &tmp[..2], EditKind::Transpose, 0.0, -1.5, &[], None);
-            }
-            tmp.swap(0, 1);
-        }
         let mut adj = [0 as char; 12];
-        for i in 0..2 {
-            let n_adj = fill_adjacent_keys(norm[i], alphabet, &mut adj);
-            let orig_c = norm[i];
-            for &nb in &adj[..n_adj] {
-                tmp[i] = nb;
-                if model.lookup_word_logp(&tmp[..2], script).is_some() {
-                    let prior = if invalid_ru_start && i == 0 { -1.2 } else { -2.8 };
-                    consider(&mut best, &tmp[..2], EditKind::Substitute, 0.0, prior, &[], None);
-                }
+        let n_adj = fill_adjacent_keys(norm[0], alphabet, &mut adj);
+        for &nb in &adj[..n_adj] {
+            tmp[0] = nb;
+            if model.lookup_word_logp(&tmp[..2], script).is_some() {
+                consider(&mut best, &tmp[..2], EditKind::Substitute, 0.0, -1.2, &[], None);
             }
-            tmp[i] = orig_c;
         }
+        tmp[0] = norm[0];
     }
 
     // 3..8. General typos (only if autocorrect is enabled and word is unknown)
@@ -800,6 +837,19 @@ pub fn map_preceding_short_for_layout(
     if uni_lp < min_lp {
         return None;
     }
+    // Never steal a common real 2-letter word in its source script (e.g. `ok`, `no`, `he`, `it`, `re`, `to`, `in`).
+    if mlen == 2 {
+        let src_script = if target_script == Script::Cyrillic {
+            Script::Latin
+        } else {
+            Script::Cyrillic
+        };
+        if let Some(raw_lp) = model.lookup_word_logp(&raw_norm[..len], src_script) {
+            if raw_lp >= -10.0 || (uni_lp - raw_lp) < 5.0 {
+                return None;
+            }
+        }
+    }
     Some(mapped_raw[..mlen].iter().collect())
 }
 
@@ -888,6 +938,37 @@ fn try_layout_swap(
     let has_layout_punct = chars.iter().any(|&c| is_en_layout_punct(c));
     let is_morph = target_script == Script::Cyrillic && model.is_morph_word(&mapped_norm[..mlen]);
     let user_known = user.accept_count(&mapped_norm[..mlen]) >= 1 && (mlen >= 4 || has_layout_punct);
+
+    // Handle RU -> EN contractions/punctuated words mapped from Cyrillic (`вщтэт -> don't`, `руддщб -> hello,`).
+    let mapped_has_en_punct = target_script == Script::Latin && mapped_norm[..mlen].iter().any(|&c| is_en_layout_punct(c));
+    if mapped_has_en_punct {
+        let mut pe = mlen;
+        while pe > 0 && is_trailing_sentence_punct(mapped_norm[pe - 1]) {
+            pe -= 1;
+        }
+        let stem_known = pe >= 3 && model.lookup_word_logp(&mapped_norm[..pe], Script::Latin).is_some();
+        let all_parts_known = !stem_known
+            && mapped_norm[..pe].contains(&'\'')
+            && mapped_norm[..pe].split(|&c| c == '\'').all(|part| {
+                part.is_empty()
+                    || model.lookup_word_logp(part, Script::Latin).is_some()
+                    || matches!(part, ['t'] | ['s'] | ['m'] | ['d'] | ['l', 'l'] | ['r', 'e'] | ['v', 'e'])
+            });
+        if stem_known || all_parts_known {
+            let fixed: String = mapped_raw[..mlen].iter().collect();
+            return Some(Correction {
+                original: original.to_string(),
+                fixed,
+                kind: EditKind::LayoutSwap,
+                typed_score,
+                best_score: cand_score,
+                posterior_gain: (cand_score - typed_score).max(20.0),
+                timing_bonus: 0.0,
+                removed_indices: Vec::new(),
+            });
+        }
+        return None;
+    }
 
     let min_uni = match (mlen, has_layout_punct) {
         (3, true) => -12.5,  // `,kz` -> `бля`, `[eq` -> `хуй`, `'nj` -> `это`

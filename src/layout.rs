@@ -316,14 +316,24 @@ pub fn map_ru_to_en_char(c: char) -> Option<char> {
         'ь' => 'm', 'б' => ',', 'ю' => '.',
         _ => return None,
     };
-    if upper && base.is_ascii_alphabetic() {
-        Some(base.to_ascii_uppercase())
-    } else {
-        Some(base)
+    if !upper {
+        return Some(base);
     }
+    let shifted = match base {
+        '`' => '~',
+        '[' => '{',
+        ']' => '}',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        ch if ch.is_ascii_alphabetic() => ch.to_ascii_uppercase(),
+        ch => ch,
+    };
+    Some(shifted)
 }
 
-/// Try converting a mistyped-layout token (`ghbdtn` -> `привет`, `,kz` -> `бля`, `t,fk` -> `ебал`, `руддщ` -> `hello`).
+/// Try converting a mistyped-layout token (`ghbdtn` -> `привет`, `,kz` -> `бля`, `t,fk` -> `ебал`, `руддщ` -> `hello`, `вщтэт` -> `don't`).
 /// Returns `(target_script, len)` and writes raw/normalized mapped chars into fixed stack buffers.
 pub fn try_map_layout(
     chars: &[char],
@@ -348,12 +358,22 @@ pub fn try_map_layout(
             return Some((Script::Cyrillic, len));
         }
     } else if has_cyr && !has_ascii_alpha {
+        let mut any_en_alpha = false;
         for (i, &c) in chars.iter().enumerate() {
             let m = map_ru_to_en_char(c)?;
             raw_out[i] = m;
-            norm_out[i] = m.to_ascii_lowercase();
+            let lc = m.to_ascii_lowercase();
+            norm_out[i] = lc;
+            if lc.is_ascii_lowercase() {
+                any_en_alpha = true;
+            }
         }
-        if norm_out[..len].iter().all(|c| c.is_ascii_lowercase()) {
+        // Allow mapped EN layout punctuation (e.g. `б`->`,`, `ю`->`.`, `э`->`'`, `ж`->`;`).
+        if any_en_alpha
+            && norm_out[..len]
+                .iter()
+                .all(|&c| c.is_ascii_lowercase() || is_en_layout_punct(c))
+        {
             return Some((Script::Latin, len));
         }
     }

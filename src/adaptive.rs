@@ -301,6 +301,12 @@ impl KeyTimingTracker {
         for flag in &self.is_down {
             flag.store(false, Ordering::Relaxed);
         }
+        self.last_pressed_vk.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn reset_last_pressed(&self) {
+        self.last_pressed_vk.store(0, Ordering::Relaxed);
     }
 
     #[inline]
