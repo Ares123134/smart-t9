@@ -2,8 +2,8 @@
 
 use smart_t9::adaptive::{KeyTimingTracker, UserProfile};
 use smart_t9::config::Config;
-use smart_t9::engine::analyze_word;
-use smart_t9::layout::{detect_script, normalize_char};
+use smart_t9::engine::{analyze_word, map_preceding_short_for_layout};
+use smart_t9::layout::{detect_script, normalize_char, Script};
 use smart_t9::model::{
     build_morph_bloom, ingest_freq_file, ingest_rank_file, ingest_text_file, train_model, LanguageModel, TrainOptions,
 };
@@ -668,8 +668,41 @@ fn cmd_test(args: &[String]) {
         ("ghbdtn", "привет"),
         ("Ghbdtn", "Привет"),
         ("GHBDTN", "ПРИВЕТ"),
+        ("ghbdtn,", "привет,"),
         ("[jhjij", "хорошо"),
+        ("{jhjij", "Хорошо"),
         ("'nj", "это"),
+        ("\"nj", "Это"),
+        (",kz", "бля"),
+        ("<kz", "Бля"),
+        (",kznm", "блять"),
+        (",kzlm", "блядь"),
+        ("t,fk", "ебал"),
+        ("t,kfy", "еблан"),
+        ("pft,fkcz", "заебался"),
+        ("[eq", "хуй"),
+        ("gj[eq", "похуй"),
+        ("yf[eq", "нахуй"),
+        ("gbpltw", "пиздец"),
+        (",eltn", "будет"),
+        (",skj", "было"),
+        (",snm", "быть"),
+        (",jkmit", "больше"),
+        ("nt,z", "тебя"),
+        ("ct,z", "себя"),
+        ("cgfcb,j", "спасибо"),
+        ("hf,jnf", "работа"),
+        ("vj;yj", "можно"),
+        ("ye;yj", "нужно"),
+        ("nj;t", "тоже"),
+        ("lf;t", "даже"),
+        ("vj;tn", "может"),
+        (";bpym", "жизнь"),
+        (";tyf", "жена"),
+        ("pyf.", "знаю"),
+        ("k.,k.", "люблю"),
+        ("k.lb", "люди"),
+        ("c.lf", "сюда"),
         ("rfr", "как"),
         ("ltkf", "дела"),
         ("gjxtve", "почему"),
@@ -689,8 +722,22 @@ fn cmd_test(args: &[String]) {
         ("гзвфеу", "update"),
         ("ыгзук", "super"),
         ("зкщоусе", "project"),
-        // MUST KEEP (real words, slang, dev acronyms, contractions)
+        // Trailing punctuation preserved on regular fixes
+        ("helloo,", "hello,"),
+        ("becuase.", "because."),
+        // MUST KEEP (real words, slang, dev acronyms, contractions, filenames, code)
         ("hello", "hello"),
+        ("hello,", "hello,"),
+        ("world.", "world."),
+        ("config.ini", "config.ini"),
+        ("foo.bar", "foo.bar"),
+        ("foo[bar]", "foo[bar]"),
+        ("std::vec", "std::vec"),
+        ("a,b", "a,b"),
+        ("x,y", "x,y"),
+        ("i,j", "i,j"),
+        ("i.e", "i.e"),
+        ("e.g", "e.g"),
         ("rust", "rust"),
         ("github", "github"),
         ("commit", "commit"),
@@ -713,7 +760,18 @@ fn cmd_test(args: &[String]) {
         ("gpu", "gpu"),
         ("ram", "ram"),
         ("rgb", "rgb"),
+        ("json", "json"),
+        ("yaml", "yaml"),
+        ("html", "html"),
+        ("rgba", "rgba"),
+        ("http", "http"),
+        ("grpc", "grpc"),
+        ("wasm", "wasm"),
+        ("toml", "toml"),
         ("don't", "don't"),
+        ("it's", "it's"),
+        ("can't", "can't"),
+        ("i'm", "i'm"),
         ("привет", "привет"),
         ("как", "как"),
         ("дела", "дела"),
@@ -728,6 +786,22 @@ fn cmd_test(args: &[String]) {
             println!("FAIL [layout] '{inp}' -> got='{got}' expected='{exp}' (score={:.2}, skip={:?})", r.typed_score, r.skipped_reason);
         }
     }
+
+    // Retroactive 1-2 char layout prefix mapping (`z t,fk` -> `я ебал`, `z yt pyf.` -> `я не знаю`).
+    assert_eq!(map_preceding_short_for_layout("z", Script::Cyrillic, &model, &user).as_deref(), Some("я"));
+    assert_eq!(map_preceding_short_for_layout("Z", Script::Cyrillic, &model, &user).as_deref(), Some("Я"));
+    assert_eq!(map_preceding_short_for_layout("d", Script::Cyrillic, &model, &user).as_deref(), Some("в"));
+    assert_eq!(map_preceding_short_for_layout("b", Script::Cyrillic, &model, &user).as_deref(), Some("и"));
+    assert_eq!(map_preceding_short_for_layout("yt", Script::Cyrillic, &model, &user).as_deref(), Some("не"));
+    assert_eq!(map_preceding_short_for_layout("lf", Script::Cyrillic, &model, &user).as_deref(), Some("да"));
+    assert_eq!(map_preceding_short_for_layout("ns", Script::Cyrillic, &model, &user).as_deref(), Some("ты"));
+    assert_eq!(map_preceding_short_for_layout("vs", Script::Cyrillic, &model, &user).as_deref(), Some("мы"));
+    assert_eq!(map_preceding_short_for_layout("ok", Script::Cyrillic, &model, &user), None);
+    assert_eq!(map_preceding_short_for_layout("no", Script::Cyrillic, &model, &user), None);
+    assert_eq!(map_preceding_short_for_layout("i", Script::Cyrillic, &model, &user), None);
+    assert_eq!(map_preceding_short_for_layout("ф", Script::Latin, &model, &user).as_deref(), Some("a"));
+    assert_eq!(map_preceding_short_for_layout("ш", Script::Latin, &model, &user).as_deref(), Some("i"));
+    assert_eq!(map_preceding_short_for_layout("тщ", Script::Latin, &model, &user).as_deref(), Some("no"));
 
     println!(
         "\nResult: {}/{} passed ({} failed) | layout={}/{} | load={:.1}ms | RAM={:.2} MB | undo-iso=OK | healthy-aging=OK | wrap=OK | laugh-guard=OK | chatter-adapt={}->{}ms | persist=OK | updater=OK | game-chat-gate=OK",

@@ -10,8 +10,8 @@
 use crate::adaptive::{KeyTimingTracker, UserProfile};
 use crate::config::Config;
 use crate::layout::{
-    detect_case, detect_script, fill_adjacent_keys, normalize_char, phonetic_confusions,
-    preserve_yo_case, try_map_layout, vowel_alt, Script, WordCase,
+    detect_case, detect_script, fill_adjacent_keys, is_en_layout_punct, is_trailing_sentence_punct,
+    normalize_char, phonetic_confusions, preserve_yo_case, try_map_layout, vowel_alt, Script, WordCase,
 };
 use crate::model::LanguageModel;
 
@@ -89,18 +89,37 @@ pub fn analyze_word(
 
     let script = detect_script(chars);
     if script == Script::Other {
-        // Optional layout swap for QWERTY tokens containing `[`, `]`, `'`, `` ` `` (e.g. `[jhjij` -> `хорошо`).
-        if cfg.autofix_layout && len >= 3 {
-            if let Some(corr) = try_layout_swap(original, chars, -99.0, false, cfg, model, user) {
-                return AnalysisResult {
-                    typed_score: -99.0,
-                    typed_known: false,
-                    typed_has_uni: false,
-                    typed_is_morph: false,
-                    typed_char_lp: -99.0,
-                    correction: Some(corr),
-                    skipped_reason: None,
-                };
+        if cfg.autofix_layout {
+            // 1. Full-token layout swap (covers `,kz` -> `бля`, `t,fk` -> `ебал`, `pyf.` -> `знаю`, `nj;t` -> `тоже`).
+            if len >= 3 {
+                if let Some(corr) = try_layout_swap(original, chars, -99.0, false, cfg, model, user) {
+                    return AnalysisResult {
+                        typed_score: -99.0,
+                        typed_known: false,
+                        typed_has_uni: false,
+                        typed_is_morph: false,
+                        typed_char_lp: -99.0,
+                        correction: Some(corr),
+                        skipped_reason: None,
+                    };
+                }
+            }
+            // 2. If full token wasn't a layout word, peel trailing sentence punctuation
+            //    so normal `helloo,` / `becuase.` / `ghbdtn,` still fix cleanly while `config.ini` skips.
+            let mut stem_len = len;
+            while stem_len > 0 && is_trailing_sentence_punct(chars[stem_len - 1]) {
+                stem_len -= 1;
+            }
+            if stem_len < len && stem_len >= 2 {
+                let stem_str: String = chars[..stem_len].iter().collect();
+                let suffix: String = chars[stem_len..len].iter().collect();
+                let stem_gaps = &char_gaps_ms[..char_gaps_ms.len().min(stem_len)];
+                let mut sub = analyze_word(&stem_str, stem_gaps, cfg, model, user, timing);
+                if let Some(ref mut corr) = sub.correction {
+                    corr.original = original.to_string();
+                    corr.fixed.push_str(&suffix);
+                    return sub;
+                }
             }
         }
         return skip("non_alpha_or_mixed_script");
@@ -740,6 +759,50 @@ fn is_expressive_mash(norm: &[char]) -> bool {
     false
 }
 
+/// Retroactively map a preceding 1-2 char token into `target_script` when the next word
+/// just triggered a confirmed `LayoutSwap` (`z t,fk` -> `я ебал`, `z yt pyf.` -> `я не знаю`).
+pub fn map_preceding_short_for_layout(
+    raw: &str,
+    target_script: Script,
+    model: &LanguageModel,
+    user: &UserProfile,
+) -> Option<String> {
+    let mut chars = [0 as char; MAX_WORD];
+    let mut len = 0usize;
+    for c in raw.chars() {
+        if len >= 2 {
+            return None;
+        }
+        chars[len] = c;
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    let mut raw_norm = [0 as char; 2];
+    for i in 0..len {
+        raw_norm[i] = normalize_char(chars[i]);
+    }
+    if user.is_undo_protected(&raw_norm[..len]) {
+        return None;
+    }
+    let mut mapped_raw = [0 as char; MAX_WORD];
+    let mut mapped_norm = [0 as char; MAX_WORD];
+    let (mapped_script, mlen) = try_map_layout(&chars[..len], &mut mapped_raw, &mut mapped_norm)?;
+    if mapped_script != target_script {
+        return None;
+    }
+    if target_script == Script::Cyrillic && matches!(mapped_norm[0], 'ь' | 'ъ') {
+        return None;
+    }
+    let uni_lp = model.lookup_word_logp(&mapped_norm[..mlen], target_script)?;
+    let min_lp = if mlen == 1 { -7.0 } else { -8.0 };
+    if uni_lp < min_lp {
+        return None;
+    }
+    Some(mapped_raw[..mlen].iter().collect())
+}
+
 fn try_layout_swap(
     original: &str,
     chars: &[char],
@@ -763,13 +826,28 @@ fn try_layout_swap(
     let mut mapped_norm = [0 as char; MAX_WORD];
     let (target_script, mlen) = try_map_layout(chars, &mut mapped_raw, &mut mapped_norm)?;
     let (cand_score, cand_uni_opt, _) = model.score_word(&mapped_norm[..mlen], target_script, cfg.unigram_weight);
-    let cand_uni_lp = cand_uni_opt?;
-    let min_uni = if mlen == 3 { -9.5 } else { -13.5 };
-    if cand_uni_lp < min_uni {
+    let has_layout_punct = chars.iter().any(|&c| is_en_layout_punct(c));
+    let is_morph = target_script == Script::Cyrillic && model.is_morph_word(&mapped_norm[..mlen]);
+
+    let min_uni = match (mlen, has_layout_punct) {
+        (3, true) => -12.5,  // `,kz` -> `бля`, `[eq` -> `хуй`, `'nj` -> `это`
+        (3, false) => -9.5,  // keep EN 3-letter acronyms (`exe`->учу, `fps`->азы, `brb`->ики) safe
+        (4, true) => -16.5,  // `t,fk` -> `ебал`, `nj;t` -> `тоже`, `pyf.` -> `знаю`
+        (4, false) => -14.0,
+        (_, true) => -17.5,  // `t,kfy` -> `еблан`, `pft,fkcz` -> `заебался`, `gj[eq` -> `похуй`
+        (_, false) => -16.5,
+    };
+
+    let accepted = match cand_uni_opt {
+        Some(lp) => lp >= min_uni,
+        None => is_morph && ((has_layout_punct && mlen >= 5) || (!has_layout_punct && mlen >= 6 && typed_score < -25.0)),
+    };
+    if !accepted {
         return None;
     }
     let gain = cand_score - typed_score;
-    if gain < 8.0 {
+    let min_gain = if cand_uni_opt.is_some() { 8.0 } else { 12.0 };
+    if gain < min_gain {
         return None;
     }
     let fixed: String = mapped_raw[..mlen].iter().collect();

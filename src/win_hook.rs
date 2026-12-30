@@ -11,10 +11,13 @@
 
 use crate::adaptive::{write_bytes_atomic, KeyTimingTracker, UserProfile};
 use crate::config::Config;
-use crate::engine::{analyze_word, EditKind};
+use crate::engine::{analyze_word, map_preceding_short_for_layout, EditKind};
 use crate::hash::mix64;
 use crate::install::{self, wide};
-use crate::layout::{classify_char, detect_script, is_en_layout_punct, normalize_char, Script};
+use crate::layout::{
+    classify_char, detect_alpha_script, detect_script, is_en_layout_punct, is_trailing_sentence_punct,
+    normalize_char, Script,
+};
 use crate::model::LanguageModel;
 use crate::updater::{self, UpdateInfo, CURRENT_VERSION};
 use std::path::PathBuf;
@@ -148,10 +151,14 @@ struct LiveWord {
     max_hold_ms: u32,
     last_hwnd: isize,
     last_fix: Option<UndoRecord>,
+    /// Up to 2 preceding 1-2 char tokens separated by `Space` in the same window,
+    /// used for retroactive layout swap (`z t,fk` -> `я ебал`, `z yt pyf.` -> `я не знаю`).
+    prev_shorts: Vec<String>,
 }
 
 struct UndoRecord {
     original: String,
+    protect_word: String,
     fixed: String,
     delim: Delim,
     hwnd: isize,
@@ -170,6 +177,7 @@ impl LiveWord {
             max_hold_ms: 0,
             last_hwnd: 0,
             last_fix: None,
+            prev_shorts: Vec::with_capacity(2),
         }
     }
 
@@ -185,6 +193,7 @@ impl LiveWord {
     fn clear_all(&mut self) {
         self.clear_word();
         self.last_fix = None;
+        self.prev_shorts.clear();
     }
 }
 
@@ -487,6 +496,14 @@ fn translate_vk(vk: u32, scan: u32, hwnd: HWND) -> Option<char> {
 }
 
 #[inline]
+fn is_en_layout_punct_vk(vk: u8) -> bool {
+    // Physical OEM keys that produce Cyrillic letters on ЙЦУКЕН:
+    // `;:` (0xBA), `,<` (0xBC), `.>` (0xBE), `` `~ `` (0xC0), `[{` (0xDB), `]}` (0xDD), `'"` (0xDE).
+    // Excludes Russian-layout punctuation on number/slash keys (`"` = Shift+2, `;` = Shift+4, `:` = Shift+6, `,`/`.` = OEM_2).
+    matches!(vk, 0xBA | 0xBC | 0xBE | 0xC0 | 0xDB | 0xDD | 0xDE)
+}
+
+#[inline]
 fn is_never_block_vk(vk: u8) -> bool {
     matches!(
         vk as u16,
@@ -633,6 +650,7 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
     if dirty {
         if let Ok(mut w) = app.word.lock() {
             w.last_fix = None;
+            w.prev_shorts.clear();
         }
         return false;
     }
@@ -654,6 +672,9 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
 
     // For `.` after Latin words, skip so filenames/domains (`config.ini`, `example.com`) stay intact.
     if matches!(delim, Delim::Char('.')) && original.chars().all(|c| c.is_ascii_alphabetic()) {
+        if let Ok(mut w) = app.word.lock() {
+            w.prev_shorts.clear();
+        }
         return false;
     }
 
@@ -670,18 +691,66 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
     if let Some(corr) = result.correction {
         if let Some(p) = chat_probe {
             if !game_chat_allows(p.cursor_showing, p.cursor_locked_tiny, p.is_ibeam, had_overlap, max_hold_ms, corr.posterior_gain) {
+                if let Ok(mut w) = app.word.lock() {
+                    w.prev_shorts.clear();
+                }
                 return false;
             }
         }
-        let bs = corr.original.chars().count();
-        let fixed_text = corr.fixed.clone();
-        let ok = send_replace_sync(bs, &fixed_text, &delim);
+
+        let target_layout_script = if corr.kind == EditKind::LayoutSwap {
+            let fixed_chars: Vec<char> = corr.fixed.chars().collect();
+            Some(detect_alpha_script(&fixed_chars))
+        } else {
+            None
+        };
+
+        // Retroactively include up to 2 preceding 1-2 char tokens (`z t,fk` -> `я ебал`).
+        let mut combined_orig = corr.original.clone();
+        let mut combined_fixed = corr.fixed.clone();
+        let prev_tokens = app
+            .word
+            .lock()
+            .map(|mut w| std::mem::take(&mut w.prev_shorts))
+            .unwrap_or_default();
+        if let Some(t_script) = target_layout_script {
+            if !game_chat_mode && t_script != Script::Other && !prev_tokens.is_empty() {
+                if let Ok(user) = app.user.lock() {
+                    let mut matched: Vec<(&str, String)> = Vec::new();
+                    for raw_prev in prev_tokens.iter().rev() {
+                        if let Some(mapped) = map_preceding_short_for_layout(raw_prev, t_script, &app.model, &user) {
+                            matched.push((raw_prev.as_str(), mapped));
+                        } else {
+                            break;
+                        }
+                    }
+                    if !matched.is_empty() {
+                        matched.reverse();
+                        let mut o = String::new();
+                        let mut f = String::new();
+                        for (ro, rf) in matched {
+                            o.push_str(ro);
+                            o.push(' ');
+                            f.push_str(&rf);
+                            f.push(' ');
+                        }
+                        o.push_str(&corr.original);
+                        f.push_str(&corr.fixed);
+                        combined_orig = o;
+                        combined_fixed = f;
+                    }
+                }
+            }
+        }
+
+        let bs = combined_orig.chars().count();
+        let ok = send_replace_sync(bs, &combined_fixed, &delim);
         if !ok {
             if let Ok(mut w) = app.word.lock() {
                 w.last_fix = None;
             }
             if app.debug_log.load(Ordering::Relaxed) {
-                eprintln!("[smart-t9] SendInput incomplete/blocked (UIPI or game filter) for '{}' -> '{}'", corr.original, corr.fixed);
+                eprintln!("[smart-t9] SendInput incomplete/blocked (UIPI or game filter) for '{}' -> '{}'", combined_orig, combined_fixed);
             }
             return false;
         }
@@ -704,13 +773,11 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
         if app.debug_log.load(Ordering::Relaxed) {
             eprintln!(
                 "[smart-t9] FIX '{}' -> '{}' ({:?}, post={:.2}, timing={:.2}, game_chat={})",
-                corr.original, corr.fixed, corr.kind, corr.posterior_gain, corr.timing_bonus, game_chat_mode
+                combined_orig, combined_fixed, corr.kind, corr.posterior_gain, corr.timing_bonus, game_chat_mode
             );
         }
 
-        let revert_layout_to = if corr.kind == EditKind::LayoutSwap {
-            let fixed_chars: Vec<char> = corr.fixed.chars().collect();
-            let target_script = detect_script(&fixed_chars);
+        let revert_layout_to = if let Some(target_script) = target_layout_script {
             unsafe {
                 switch_window_layout(hwnd, target_script);
             }
@@ -725,10 +792,16 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
 
         // Skip recording Undo on Enter because chat apps have already sent the message.
         if cfg_snapshot.undo_enabled && !matches!(delim, Delim::Return) {
+            let protect_word = corr
+                .original
+                .trim_end_matches(is_trailing_sentence_punct)
+                .to_string();
+            let protect_word = if protect_word.is_empty() { corr.original } else { protect_word };
             if let Ok(mut w) = app.word.lock() {
                 w.last_fix = Some(UndoRecord {
-                    original: corr.original,
-                    fixed: corr.fixed,
+                    original: combined_orig,
+                    protect_word,
+                    fixed: combined_fixed,
                     delim: delim.clone(),
                     hwnd: hval,
                     removed_vks_gaps,
@@ -742,9 +815,27 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
         return true;
     }
 
+    // Buffer 1-2 char alphabetic tokens before `Space` for retroactive layout swap (`z t,fk` -> `я ебал`).
+    let orig_len = original.chars().count();
+    if let Ok(mut w) = app.word.lock() {
+        let can_keep_short = !game_chat_mode
+            && cfg_snapshot.autofix_layout
+            && matches!(delim, Delim::Space)
+            && (1..=2).contains(&orig_len)
+            && original.chars().any(|c| c.is_alphabetic());
+        if can_keep_short {
+            if w.prev_shorts.len() >= 2 {
+                w.prev_shorts.remove(0);
+            }
+            w.prev_shorts.push(original.clone());
+        } else {
+            w.prev_shorts.clear();
+        }
+    }
+
     // Only learn UNKNOWN words into `accept_slots` outside game-chat gate (never pollute with WASD!),
     // and only when autocorrect is actually ON.
-    if !game_chat_mode && cfg_snapshot.autocorrect_typos && !result.typed_known && original.chars().count() >= 2 {
+    if !game_chat_mode && cfg_snapshot.autocorrect_typos && !result.typed_known && orig_len >= 2 {
         let mut norm = [0 as char; 40];
         let mut n = 0usize;
         for c in original.chars() {
@@ -876,9 +967,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             };
             if w.chars.is_empty() && w.last_fix.is_some() {
                 let u = w.last_fix.take();
+                w.prev_shorts.clear();
                 if u.as_ref().is_some_and(|rec| rec.hwnd == hval) { u } else { None }
             } else {
                 w.last_fix = None;
+                if w.chars.is_empty() {
+                    w.prev_shorts.clear();
+                }
                 w.chars.pop();
                 w.vks.pop();
                 w.gaps_ms.pop();
@@ -890,7 +985,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             for (rvk, rgap) in &u.removed_vks_gaps {
                 app.timing.report_undo_on_key(*rvk, *rgap);
             }
-            let norm: Vec<char> = u.original.chars().map(normalize_char).collect();
+            let norm: Vec<char> = u.protect_word.chars().map(normalize_char).collect();
             if let Ok(mut user) = app.user.lock() {
                 user.record_undo_protect(&norm);
             }
@@ -945,7 +1040,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
     };
 
-    let allow_layout_punct = app.autofix_layout.load(Ordering::Relaxed) && is_en_layout_punct(ch);
     if ch.is_alphabetic() {
         if let Ok(mut w) = app.word.lock() {
             w.last_fix = None;
@@ -960,26 +1054,37 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 w.dirty = true;
             }
         }
-    } else if allow_layout_punct {
-        if let Ok(mut w) = app.word.lock() {
-            let no_cyr = w.chars.iter().all(|&c| classify_char(c) != Script::Cyrillic);
-            if no_cyr && w.chars.len() < 40 {
+    } else {
+        // When `autofix_layout` is on, buffer QWERTY keys that map to Russian letters (`,`, `.`, `;`, `:`, `[`, `'`, `"`)
+        // only while the current word contains no Cyrillic — Russian sentence punctuation still triggers immediately.
+        let can_buffer_layout_punct = app.autofix_layout.load(Ordering::Relaxed)
+            && is_en_layout_punct(ch)
+            && is_en_layout_punct_vk(vk)
+            && app
+                .word
+                .lock()
+                .map(|w| w.chars.iter().all(|&c| classify_char(c) != Script::Cyrillic))
+                .unwrap_or(false);
+        if can_buffer_layout_punct {
+            if let Ok(mut w) = app.word.lock() {
                 w.last_fix = None;
-                w.chars.push(ch);
-                w.vks.push(vk);
-                w.gaps_ms.push(dec.gap_ms.unwrap_or(999));
-            } else {
-                w.last_fix = None;
-                w.dirty = true;
+                if w.chars.len() < 40 {
+                    w.chars.push(ch);
+                    w.vks.push(vk);
+                    w.gaps_ms.push(dec.gap_ms.unwrap_or(999));
+                } else {
+                    w.dirty = true;
+                }
             }
+        } else if matches!(ch, ',' | '!' | '?' | ';' | ':' | ')' | ']' | '"' | '.') {
+            if handle_word_boundary(app, hwnd, Delim::Char(ch), game_chat_mode, ev_time_ms) {
+                return 1;
+            }
+        } else if let Ok(mut w) = app.word.lock() {
+            w.last_fix = None;
+            w.prev_shorts.clear();
+            w.dirty = true;
         }
-    } else if matches!(ch, ',' | '!' | '?' | ';' | ':' | ')' | ']' | '"' | '.') {
-        if handle_word_boundary(app, hwnd, Delim::Char(ch), game_chat_mode, ev_time_ms) {
-            return 1;
-        }
-    } else if let Ok(mut w) = app.word.lock() {
-        w.last_fix = None;
-        w.dirty = true;
     }
 
     CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam)

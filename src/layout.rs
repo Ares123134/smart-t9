@@ -249,10 +249,37 @@ pub fn preserve_yo_case(typed: &[char], fixed_norm: &[char], case: WordCase) -> 
 }
 
 /// Returns `true` for ASCII punctuation keys that produce Cyrillic letters on ЙЦУКЕН
-/// (excluding `,`, `.`, `;`, `:`, `"` so normal sentence punctuation never merges with words).
+/// (`б`, `ю`, `ж`, `э`, `х`, `ъ`, `ё` and their shifted uppercase variants).
 #[inline]
 pub fn is_en_layout_punct(c: char) -> bool {
-    matches!(c, '[' | ']' | '{' | '}' | '\'' | '`' | '~')
+    matches!(
+        c,
+        '[' | ']' | '{' | '}' | '\'' | '"' | '`' | '~' | ',' | '<' | '.' | '>' | ';' | ':'
+    )
+}
+
+/// Trailing ASCII punctuation that may end a normal word when buffered for layout detection.
+#[inline]
+pub fn is_trailing_sentence_punct(c: char) -> bool {
+    matches!(c, ',' | '.' | ';' | ':' | '"' | ']' | '}')
+}
+
+/// Detect the script of alphabetic characters in `chars`, ignoring punctuation.
+pub fn detect_alpha_script(chars: &[char]) -> Script {
+    let mut has_cyr = false;
+    let mut has_lat = false;
+    for &c in chars {
+        match classify_char(c) {
+            Script::Cyrillic => has_cyr = true,
+            Script::Latin => has_lat = true,
+            Script::Other => {}
+        }
+    }
+    match (has_cyr, has_lat) {
+        (true, false) => Script::Cyrillic,
+        (false, true) => Script::Latin,
+        _ => Script::Other,
+    }
 }
 
 /// Map a single physical QWERTY key character to its ЙЦУКЕН counterpart.
@@ -296,15 +323,15 @@ pub fn map_ru_to_en_char(c: char) -> Option<char> {
     }
 }
 
-/// Try converting a mistyped-layout token (`ghbdtn` -> `привет`, `[jhjij` -> `хорошо`, `руддщ` -> `hello`).
-/// Returns `(target_script, raw_mapped_chars, norm_mapped_chars, len)` inside fixed stack buffers.
+/// Try converting a mistyped-layout token (`ghbdtn` -> `привет`, `,kz` -> `бля`, `t,fk` -> `ебал`, `руддщ` -> `hello`).
+/// Returns `(target_script, len)` and writes raw/normalized mapped chars into fixed stack buffers.
 pub fn try_map_layout(
     chars: &[char],
     raw_out: &mut [char; 40],
     norm_out: &mut [char; 40],
 ) -> Option<(Script, usize)> {
     let len = chars.len();
-    if !(3..=40).contains(&len) {
+    if !(1..=40).contains(&len) {
         return None;
     }
     let has_ascii_alpha = chars.iter().any(|c| c.is_ascii_alphabetic());
