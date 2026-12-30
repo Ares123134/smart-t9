@@ -18,7 +18,7 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -80,7 +80,14 @@ fn env_proxy_server() -> Option<String> {
     None
 }
 
-fn http_get_once(host: &str, path: &str, accept: &str, max_bytes: usize, proxy: Option<&str>) -> Result<Vec<u8>, String> {
+fn http_get_once_progress(
+    host: &str,
+    path: &str,
+    accept: &str,
+    max_bytes: usize,
+    proxy: Option<&str>,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<Vec<u8>, String> {
     let ua = wide(&format!("smart-t9/{CURRENT_VERSION}"));
     let (access_type, proxy_w) = match proxy {
         Some(p) => (WINHTTP_ACCESS_TYPE_NAMED_PROXY, Some(wide(p))),
@@ -145,6 +152,19 @@ fn http_get_once(host: &str, path: &str, accept: &str, max_bytes: usize, proxy: 
             return Err(format!("HTTP {status}"));
         }
 
+        let mut content_len: u32 = 0;
+        let mut cl_size = std::mem::size_of::<u32>() as u32;
+        let has_cl = WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            &mut content_len as *mut u32 as *mut c_void,
+            &mut cl_size,
+            null_mut(),
+        ) != 0;
+        let total = if has_cl { content_len as u64 } else { 0 };
+        on_progress(0, total);
+
         let mut out = Vec::new();
         loop {
             let mut avail: u32 = 0;
@@ -169,6 +189,7 @@ fn http_get_once(host: &str, path: &str, accept: &str, max_bytes: usize, proxy: 
                 return Err("WinHttpReadData failed".into());
             }
             out.truncate(start + read as usize);
+            on_progress(out.len() as u64, total);
             if read == 0 {
                 break;
             }
@@ -179,6 +200,16 @@ fn http_get_once(host: &str, path: &str, accept: &str, max_bytes: usize, proxy: 
         WinHttpCloseHandle(session);
         Ok(out)
     }
+}
+
+fn http_get_once(
+    host: &str,
+    path: &str,
+    accept: &str,
+    max_bytes: usize,
+    proxy: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    http_get_once_progress(host, path, accept, max_bytes, proxy, &mut |_, _| {})
 }
 
 fn http_get_https(host: &str, path: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -339,7 +370,34 @@ pub fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
     parse_release_json(&json, CURRENT_VERSION)
 }
 
+fn http_get_https_progress(
+    host: &str,
+    path: &str,
+    accept: &str,
+    max_bytes: usize,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<Vec<u8>, String> {
+    match http_get_once_progress(host, path, accept, max_bytes, None, on_progress) {
+        Ok(bytes) => Ok(bytes),
+        Err(first_err) => {
+            if let Some(proxy) = env_proxy_server() {
+                http_get_once_progress(host, path, accept, max_bytes, Some(&proxy), on_progress).map_err(|_| first_err)
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
 pub fn download_and_launch_update(info: &UpdateInfo) -> Result<PathBuf, String> {
+    download_and_launch_update_with_progress(info, |_, _, _| {})
+}
+
+/// Phase reported to UI: `"download"`, `"verify"`, or `"restart"`.
+pub fn download_and_launch_update_with_progress<F>(info: &UpdateInfo, mut on_progress: F) -> Result<PathBuf, String>
+where
+    F: FnMut(&'static str, u64, u64),
+{
     let (host, path) = split_https_url(&info.download_url).ok_or_else(|| "invalid HTTPS download URL".to_string())?;
     if !is_allowed_download_host(host) {
         return Err("disallowed download host".into());
@@ -347,16 +405,20 @@ pub fn download_and_launch_update(info: &UpdateInfo) -> Result<PathBuf, String> 
     if info.expected_sha256.len() != 64 || !info.expected_sha256.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("invalid expected SHA-256 checksum".into());
     }
-    let bytes = http_get_https(host, path, "application/octet-stream", 32 * 1024 * 1024)?;
+    let bytes = http_get_https_progress(host, path, "application/octet-stream", 32 * 1024 * 1024, &mut |done, total| {
+        on_progress("download", done, total);
+    })?;
     if bytes.len() < 512 * 1024 || &bytes[0..2] != b"MZ" {
         return Err("downloaded file is not a valid Windows executable".into());
     }
+    on_progress("verify", bytes.len() as u64, bytes.len() as u64);
     // Fail-closed SHA-256 verification: never execute an unverified update binary.
     let actual = sha256_hex(&bytes);
     if !actual.eq_ignore_ascii_case(&info.expected_sha256) {
         return Err("SHA-256 checksum mismatch".into());
     }
 
+    on_progress("restart", bytes.len() as u64, bytes.len() as u64);
     let safe_ver: String = info
         .version
         .chars()

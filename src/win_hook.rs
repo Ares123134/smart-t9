@@ -30,12 +30,14 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateBitmap, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
-    FW_NORMAL, FW_SEMIBOLD, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetMonitorInfoW, InvalidateRect,
+    MonitorFromWindow, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_SWISS,
+    FW_NORMAL, FW_SEMIBOLD, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
+    TRANSPARENT,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -53,42 +55,60 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetClipCursor, GetCursorInfo, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsZoomed, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, GetClassNameW, GetClipCursor, GetCursorInfo,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
     SetForegroundWindow, SetTimer, SetWindowsHookExW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CURSORINFO, CURSOR_SHOWING, GWL_EXSTYLE, GWL_STYLE,
-    HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDC_IBEAM, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, GWL_EXSTYLE,
+    GWL_STYLE, HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDC_IBEAM, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    LR_DEFAULTCOLOR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_UPDATE_POPUP: u32 = WM_APP + 2;
-const POPUP_W: i32 = 336;
-const POPUP_H: i32 = 104;
-const POPUP_TIMER_ID: usize = 1;
-// Update button rect inside popup (client coordinates)
-const BTN_UPD_X1: i32 = 18;
-const BTN_UPD_Y1: i32 = 60;
-const BTN_UPD_X2: i32 = 148;
-const BTN_UPD_Y2: i32 = 90;
-// Close "×" button rect inside popup (top-right)
-const BTN_CLS_X1: i32 = POPUP_W - 34;
-const BTN_CLS_Y1: i32 = 6;
-const BTN_CLS_X2: i32 = POPUP_W - 6;
-const BTN_CLS_Y2: i32 = 32;
+const POPUP_W: i32 = 408;
+const POPUP_H: i32 = 158;
+const POPUP_DISMISS_TIMER: usize = 1;
+const POPUP_ANIM_TIMER: usize = 2;
+// Interactive button rects (client coordinates)
+const BTN_PRI_X1: i32 = 22;
+const BTN_PRI_Y1: i32 = 108;
+const BTN_PRI_X2: i32 = 166;
+const BTN_PRI_Y2: i32 = 140;
+const BTN_SEC_X1: i32 = 178;
+const BTN_SEC_Y1: i32 = 108;
+const BTN_SEC_X2: i32 = 278;
+const BTN_SEC_Y2: i32 = 140;
+const BTN_CLS_X1: i32 = POPUP_W - 38;
+const BTN_CLS_Y1: i32 = 10;
+const BTN_CLS_X2: i32 = POPUP_W - 10;
+const BTN_CLS_Y2: i32 = 38;
+
+// Palette matched directly to `assets/banner.png` (matte graphite desk + muted sage switch + warm amber lights).
+const COL_BG: u32 = 0x001A_1816;       // #16181A (BGR)
+const COL_BORDER: u32 = 0x003F_3935;   // #35393F
+const COL_SURFACE: u32 = 0x002A_2623;  // #23262A (keycap button)
+const COL_SURFACE_H: u32 = 0x0036_302C;// #2C3036 (hover)
+const COL_SAGE: u32 = 0x008A_A36F;     // #6FA38A (banner sage divider & legend)
+const COL_SAGE_BTN: u32 = 0x0065_7F4B; // #4B7F65 (crisp readable primary button)
+const COL_SAGE_H: u32 = 0x0079_955E;   // #5E9579 (hover)
+const COL_TEXT: u32 = 0x00F1_EFEC;     // #ECEFF1
+const COL_MUTED: u32 = 0x00A6_A09A;    // #9AA0A6
+const COL_ERR: u32 = 0x006B_6BB8;      // #B86B6B (muted terracotta)
 
 #[derive(Clone)]
 enum PopupMode {
     Hidden,
     Checking,
-    Available(String),
-    Downloading(String),
+    Available { ver: String, centered: bool },
+    Downloading { ver: String, done: u64, total: u64, phase: &'static str },
+    UpToDate,
+    Error(String),
 }
 const ID_STATUS: usize = 1001;
 const ID_TOGGLE_ENABLED: usize = 1002;
@@ -210,6 +230,8 @@ struct AppState {
     updating: AtomicBool,
     popup_hwnd: AtomicIsize,
     popup_mode: Mutex<PopupMode>,
+    popup_hover: std::sync::atomic::AtomicU8,
+    popup_anim_step: AtomicU32,
 
     total_typos_fixed: AtomicU64,
     total_chatter_collapses: AtomicU64,
@@ -1028,13 +1050,13 @@ unsafe fn create_tray_icon(active: bool, has_update: bool) -> HICON {
             } else if d <= 6.8 {
                 pixels[y * size + x] = border;
             }
-            // Crisp blue badge dot in top-right when an update is available (works even with ToastEnabled=0).
+            // Warm amber fairy-light badge dot in top-right (matches banner lights, works even with ToastEnabled=0).
             if has_update {
                 let ux = x as f32 - 12.2;
                 let uy = y as f32 - 3.6;
                 let ud = (ux * ux + uy * uy).sqrt();
                 if ud <= 2.6 {
-                    pixels[y * size + x] = 0xFF38BDF8;
+                    pixels[y * size + x] = 0xFFE0_B063;
                 } else if ud <= 3.7 {
                     pixels[y * size + x] = border;
                 }
@@ -1110,29 +1132,73 @@ fn fill_rgb(hdc: windows_sys::Win32::Graphics::Gdi::HDC, x1: i32, y1: i32, x2: i
     }
 }
 
+unsafe fn apply_win11_rounded_corners(hwnd: HWND) {
+    let lib_name = wide("dwmapi.dll");
+    let hmod = LoadLibraryW(lib_name.as_ptr());
+    if hmod.is_null() {
+        return;
+    }
+    let fn_name = b"DwmSetWindowAttribute\0";
+    let Some(proc_addr) = GetProcAddress(hmod, fn_name.as_ptr()) else {
+        return;
+    };
+    type DwmSetFn = unsafe extern "system" fn(HWND, u32, *const std::ffi::c_void, u32) -> i32;
+    let dwm_set: DwmSetFn = std::mem::transmute(proc_addr);
+    let corner_pref: u32 = 2; // DWMWCP_ROUND
+    let _ = dwm_set(hwnd, 33, &corner_pref as *const u32 as *const _, 4);
+    let border_col: u32 = COL_BORDER; // DWMWA_BORDER_COLOR
+    let _ = dwm_set(hwnd, 34, &border_col as *const u32 as *const _, 4);
+}
+
+#[inline]
+fn hit_rect(x: i32, y: i32, x1: i32, y1: i32, x2: i32, y2: i32) -> bool {
+    x >= x1 && x <= x2 && y >= y1 && y <= y2
+}
+
 unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let hdc_screen = BeginPaint(hwnd, &mut ps);
+            // Offscreen double-buffer for zero-flicker hover & progress updates.
+            let hdc = CreateCompatibleDC(hdc_screen);
+            let hbm = CreateCompatibleBitmap(hdc_screen, POPUP_W, POPUP_H);
+            let old_bm = SelectObject(hdc, hbm);
+
             if let Some(app) = APP.get() {
                 let mode = app.popup_mode.lock().map(|m| m.clone()).unwrap_or(PopupMode::Hidden);
-                // Dark modern card (#1A1F29 -> BGR 0x291F1A) with thin border and emerald/cyan left stripe.
-                fill_rgb(hdc, 0, 0, POPUP_W, POPUP_H, 0x0029_1F1A);
-                let border = CreateSolidBrush(0x0059_463B);
+                let hover = app.popup_hover.load(Ordering::Relaxed);
+                let anim = app.popup_anim_step.load(Ordering::Relaxed);
+
+                // Matte graphite desk background + hairline keycap border + subtle top accent strip.
+                fill_rgb(hdc, 0, 0, POPUP_W, POPUP_H, COL_BG);
+                let b_border = CreateSolidBrush(COL_BORDER);
                 let rc_all = RECT { left: 0, top: 0, right: POPUP_W, bottom: POPUP_H };
-                FrameRect(hdc, &rc_all, border);
-                DeleteObject(border);
-                let stripe = match mode {
-                    PopupMode::Downloading(_) => 0x00F8_BD38, // cyan-blue in BGR
-                    PopupMode::Checking => 0x0099_8877,
-                    _ => 0x0071_CC2E, // emerald #2ECC71 in BGR
+                FrameRect(hdc, &rc_all, b_border);
+                DeleteObject(b_border);
+
+                let accent = match mode {
+                    PopupMode::Error(_) => COL_ERR,
+                    _ => COL_SAGE,
                 };
-                fill_rgb(hdc, 0, 0, 4, POPUP_H, stripe);
+                fill_rgb(hdc, 0, 0, POPUP_W, 2, accent);
+
+                // Small embedded keycap icon on top-left.
+                let hinst = GetModuleHandleW(null());
+                let icon = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 24, 24, LR_DEFAULTCOLOR) as HICON;
+                if !icon.is_null() {
+                    DrawIconEx(hdc, 22, 18, icon, 24, 24, 0, null_mut(), DI_NORMAL);
+                    DestroyIcon(icon);
+                }
 
                 let font_name = wide("Segoe UI");
-                let f_title = CreateFontW(
-                    -15, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
+                let f_brand = CreateFontW(
+                    -16, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
+                    OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                    (DEFAULT_PITCH | FF_SWISS) as u32, font_name.as_ptr(),
+                );
+                let f_btn = CreateFontW(
+                    -13, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
                     OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
                     (DEFAULT_PITCH | FF_SWISS) as u32, font_name.as_ptr(),
                 );
@@ -1144,82 +1210,218 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 
                 SetBkMode(hdc, TRANSPARENT as i32);
 
-                let (title, sub, show_btn) = match mode {
+                let (title, pill, sub, pri_label, sec_label, bar_state) = match &mode {
                     PopupMode::Checking => (
-                        "Проверяю обновления...".to_string(),
-                        "Запрашиваю последний релиз на GitHub".to_string(),
-                        false,
+                        "Проверяю обновления".to_string(),
+                        format!("v{CURRENT_VERSION}"),
+                        "Запрашиваю последний релиз на GitHub...".to_string(),
+                        None,
+                        None,
+                        Some((-1i32, anim)),
                     ),
-                    PopupMode::Available(v) => (
-                        format!("Доступен smart-t9 v{v}"),
-                        format!("У тебя сейчас v{CURRENT_VERSION} — обновиться за пару секунд?"),
-                        true,
+                    PopupMode::Available { ver, .. } => (
+                        format!("Доступен smart-t9 v{ver}"),
+                        format!("v{CURRENT_VERSION} → v{ver}"),
+                        "Скачается с GitHub, сверится SHA-256 и перезапустится без прав админа.".to_string(),
+                        Some("Обновиться"),
+                        Some("Позже"),
+                        None,
                     ),
-                    PopupMode::Downloading(v) => (
-                        format!("Обновляю до v{v}..."),
-                        "Скачиваю smart-t9.exe и сверяю SHA-256".to_string(),
-                        false,
+                    PopupMode::Downloading { ver, done, total, phase } => {
+                        let (pct, text) = match *phase {
+                            "verify" => (100i32, "Проверяю SHA-256...".to_string()),
+                            "restart" => (100i32, "Перезапускаю smart-t9...".to_string()),
+                            _ if *total > 0 => {
+                                let p = ((*done as f64 * 100.0) / (*total as f64)).clamp(0.0, 100.0) as i32;
+                                (
+                                    p,
+                                    format!(
+                                        "Скачиваю smart-t9.exe · {:.1} / {:.1} МБ ({p}%)",
+                                        *done as f64 / (1024.0 * 1024.0),
+                                        *total as f64 / (1024.0 * 1024.0),
+                                    ),
+                                )
+                            }
+                            _ => (-1i32, format!("Скачиваю smart-t9.exe · {:.1} МБ", *done as f64 / (1024.0 * 1024.0))),
+                        };
+                        (format!("Обновляю до v{ver}"), format!("v{ver}"), text, None, None, Some((pct, anim)))
+                    }
+                    PopupMode::UpToDate => (
+                        "У тебя последняя версия".to_string(),
+                        format!("v{CURRENT_VERSION}"),
+                        "Обновлений на GitHub пока нет — всё свежее.".to_string(),
+                        Some("Ок"),
+                        None,
+                        None,
                     ),
-                    PopupMode::Hidden => (String::new(), String::new(), false),
+                    PopupMode::Error(err) => (
+                        "Не удалось обновить".to_string(),
+                        format!("v{CURRENT_VERSION}"),
+                        err.clone(),
+                        Some("Ок"),
+                        None,
+                        None,
+                    ),
+                    PopupMode::Hidden => (String::new(), String::new(), String::new(), None, None, None),
                 };
 
-                let old_f = SelectObject(hdc, f_title);
-                SetTextColor(hdc, 0x00F8_F4F2);
-                let mut rc_t = RECT { left: 18, top: 12, right: POPUP_W - 38, bottom: 34 };
+                // Title
+                let old_f = SelectObject(hdc, f_brand);
+                SetTextColor(hdc, COL_TEXT);
+                let mut rc_t = RECT { left: 54, top: 15, right: POPUP_W - 48, bottom: 39 };
                 let wt = wide(&title);
                 DrawTextW(hdc, wt.as_ptr(), -1, &mut rc_t, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
+                // Minimal sage divider (matching `assets/banner.png`)
+                fill_rgb(hdc, 54, 43, 92, 45, accent);
+
+                // Version pill beside divider
                 SelectObject(hdc, f_sub);
-                SetTextColor(hdc, 0x00B8_AAA0);
-                let mut rc_s = RECT { left: 18, top: 34, right: POPUP_W - 16, bottom: 54 };
+                SetTextColor(hdc, COL_MUTED);
+                let mut rc_p = RECT { left: 102, top: 36, right: POPUP_W - 22, bottom: 52 };
+                let wp = wide(&pill);
+                DrawTextW(hdc, wp.as_ptr(), -1, &mut rc_p, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+                // Subtitle / error body
+                SetTextColor(hdc, 0x00C6_C0BA);
+                let mut rc_s = RECT { left: 22, top: 59, right: POPUP_W - 22, bottom: 98 };
                 let ws = wide(&sub);
-                DrawTextW(hdc, ws.as_ptr(), -1, &mut rc_s, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                DrawTextW(hdc, ws.as_ptr(), -1, &mut rc_s, DT_LEFT | DT_WORDBREAK);
 
                 // Close "×"
-                SetTextColor(hdc, 0x00B8_AAA0);
+                if hover == 3 {
+                    fill_rgb(hdc, BTN_CLS_X1, BTN_CLS_Y1, BTN_CLS_X2, BTN_CLS_Y2, COL_SURFACE_H);
+                }
+                SetTextColor(hdc, if hover == 3 { COL_TEXT } else { COL_MUTED });
+                SelectObject(hdc, f_brand);
                 let mut rc_x = RECT { left: BTN_CLS_X1, top: BTN_CLS_Y1, right: BTN_CLS_X2, bottom: BTN_CLS_Y2 };
                 let wx = wide("×");
                 DrawTextW(hdc, wx.as_ptr(), -1, &mut rc_x, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
-                if show_btn {
-                    fill_rgb(hdc, BTN_UPD_X1, BTN_UPD_Y1, BTN_UPD_X2, BTN_UPD_Y2, 0x0060_AE27);
-                    SetTextColor(hdc, 0x00FF_FFFF);
-                    SelectObject(hdc, f_title);
-                    let mut rc_b = RECT { left: BTN_UPD_X1, top: BTN_UPD_Y1, right: BTN_UPD_X2, bottom: BTN_UPD_Y2 };
-                    let wb = wide("Обновиться");
+                // Progress bar (for Checking / Downloading)
+                if let Some((pct, step)) = bar_state {
+                    let bx1 = 22;
+                    let by1 = 114;
+                    let bx2 = POPUP_W - 22;
+                    let by2 = 124;
+                    fill_rgb(hdc, bx1, by1, bx2, by2, COL_SURFACE);
+                    let bw = bx2 - bx1;
+                    if pct >= 0 {
+                        let fw = (bw * pct.clamp(0, 100)) / 100;
+                        if fw > 0 {
+                            fill_rgb(hdc, bx1, by1, bx1 + fw, by2, accent);
+                        }
+                    } else {
+                        let seg = bw / 3;
+                        let travel = (bw - seg).max(1);
+                        let off = ((step as i32 * 14) % (travel * 2)) - travel;
+                        let sx = bx1 + (travel - off.abs());
+                        fill_rgb(hdc, sx, by1, (sx + seg).min(bx2), by2, accent);
+                    }
+                }
+
+                // Primary button
+                SelectObject(hdc, f_btn);
+                if let Some(lbl) = pri_label {
+                    let bg = if matches!(mode, PopupMode::Error(_)) {
+                        if hover == 1 { 0x007A_7AC8 } else { COL_ERR }
+                    } else if hover == 1 {
+                        COL_SAGE_H
+                    } else {
+                        COL_SAGE_BTN
+                    };
+                    fill_rgb(hdc, BTN_PRI_X1, BTN_PRI_Y1, BTN_PRI_X2, BTN_PRI_Y2, bg);
+                    SetTextColor(hdc, 0x00F8_FBF9);
+                    let mut rc_b = RECT { left: BTN_PRI_X1, top: BTN_PRI_Y1, right: BTN_PRI_X2, bottom: BTN_PRI_Y2 };
+                    let wb = wide(lbl);
                     DrawTextW(hdc, wb.as_ptr(), -1, &mut rc_b, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
                 }
 
+                // Secondary button ("Позже")
+                if let Some(lbl) = sec_label {
+                    fill_rgb(hdc, BTN_SEC_X1, BTN_SEC_Y1, BTN_SEC_X2, BTN_SEC_Y2, if hover == 2 { COL_SURFACE_H } else { COL_SURFACE });
+                    let b_sec = CreateSolidBrush(COL_BORDER);
+                    let rc_sb = RECT { left: BTN_SEC_X1, top: BTN_SEC_Y1, right: BTN_SEC_X2, bottom: BTN_SEC_Y2 };
+                    FrameRect(hdc, &rc_sb, b_sec);
+                    DeleteObject(b_sec);
+                    SetTextColor(hdc, 0x00D8_D3CE);
+                    let mut rc_s2 = rc_sb;
+                    let ws2 = wide(lbl);
+                    DrawTextW(hdc, ws2.as_ptr(), -1, &mut rc_s2, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                }
+
                 SelectObject(hdc, old_f);
-                DeleteObject(f_title);
+                DeleteObject(f_brand);
+                DeleteObject(f_btn);
                 DeleteObject(f_sub);
             }
+
+            BitBlt(hdc_screen, 0, 0, POPUP_W, POPUP_H, hdc, 0, 0, SRCCOPY);
+            SelectObject(hdc, old_bm);
+            DeleteObject(hbm);
+            DeleteDC(hdc);
             EndPaint(hwnd, &ps);
+            0
+        }
+        WM_MOUSEMOVE => {
+            if let Some(app) = APP.get() {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let mode = app.popup_mode.lock().map(|m| m.clone()).unwrap_or(PopupMode::Hidden);
+                let has_pri = matches!(mode, PopupMode::Available { .. } | PopupMode::UpToDate | PopupMode::Error(_));
+                let has_sec = matches!(mode, PopupMode::Available { .. });
+                let next = if hit_rect(x, y, BTN_CLS_X1, BTN_CLS_Y1, BTN_CLS_X2, BTN_CLS_Y2) {
+                    3
+                } else if has_pri && hit_rect(x, y, BTN_PRI_X1, BTN_PRI_Y1, BTN_PRI_X2, BTN_PRI_Y2) {
+                    1
+                } else if has_sec && hit_rect(x, y, BTN_SEC_X1, BTN_SEC_Y1, BTN_SEC_X2, BTN_SEC_Y2) {
+                    2
+                } else {
+                    0
+                };
+                if app.popup_hover.swap(next, Ordering::Relaxed) != next {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
             0
         }
         WM_LBUTTONUP => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            if x >= BTN_CLS_X1 && x <= BTN_CLS_X2 && y >= BTN_CLS_Y1 && y <= BTN_CLS_Y2 {
-                KillTimer(hwnd, POPUP_TIMER_ID);
-                ShowWindow(hwnd, SW_HIDE);
-            } else if x >= BTN_UPD_X1 && x <= BTN_UPD_X2 && y >= BTN_UPD_Y1 && y <= BTN_UPD_Y2 {
-                if let Some(app) = APP.get() {
-                    let can_click = matches!(
-                        app.popup_mode.lock().map(|m| m.clone()).unwrap_or(PopupMode::Hidden),
-                        PopupMode::Available(_)
-                    );
-                    if can_click {
-                        start_update_install(app);
+            if let Some(app) = APP.get() {
+                let mode = app.popup_mode.lock().map(|m| m.clone()).unwrap_or(PopupMode::Hidden);
+                let close_hit = hit_rect(x, y, BTN_CLS_X1, BTN_CLS_Y1, BTN_CLS_X2, BTN_CLS_Y2);
+                let pri_hit = hit_rect(x, y, BTN_PRI_X1, BTN_PRI_Y1, BTN_PRI_X2, BTN_PRI_Y2);
+                let sec_hit = hit_rect(x, y, BTN_SEC_X1, BTN_SEC_Y1, BTN_SEC_X2, BTN_SEC_Y2);
+                if close_hit {
+                    set_popup_mode(app, PopupMode::Hidden);
+                } else if pri_hit {
+                    match mode {
+                        PopupMode::Available { .. } => start_update_install(app),
+                        PopupMode::UpToDate | PopupMode::Error(_) => set_popup_mode(app, PopupMode::Hidden),
+                        _ => {}
                     }
+                } else if sec_hit && matches!(mode, PopupMode::Available { .. }) {
+                    set_popup_mode(app, PopupMode::Hidden);
                 }
             }
             0
         }
         WM_TIMER => {
-            if wparam == POPUP_TIMER_ID {
-                KillTimer(hwnd, POPUP_TIMER_ID);
+            if wparam == POPUP_DISMISS_TIMER {
+                KillTimer(hwnd, POPUP_DISMISS_TIMER);
+                KillTimer(hwnd, POPUP_ANIM_TIMER);
+                if let Some(app) = APP.get() {
+                    if let Ok(mut slot) = app.popup_mode.lock() {
+                        *slot = PopupMode::Hidden;
+                    }
+                }
                 ShowWindow(hwnd, SW_HIDE);
+            } else if wparam == POPUP_ANIM_TIMER {
+                if let Some(app) = APP.get() {
+                    app.popup_anim_step.fetch_add(1, Ordering::Relaxed);
+                    InvalidateRect(hwnd, null(), 0);
+                }
             }
             0
         }
@@ -1233,23 +1435,61 @@ unsafe fn apply_popup_on_ui_thread(app: &AppState) {
         return;
     }
     let mode = app.popup_mode.lock().map(|m| m.clone()).unwrap_or(PopupMode::Hidden);
+    let was_visible = IsWindowVisible(p_hwnd) != 0;
+    if !matches!(mode, PopupMode::Downloading { .. }) {
+        app.popup_hover.store(0, Ordering::Relaxed);
+    }
     match mode {
         PopupMode::Hidden => {
-            KillTimer(p_hwnd, POPUP_TIMER_ID);
+            KillTimer(p_hwnd, POPUP_DISMISS_TIMER);
+            KillTimer(p_hwnd, POPUP_ANIM_TIMER);
             ShowWindow(p_hwnd, SW_HIDE);
         }
-        PopupMode::Checking | PopupMode::Available(_) | PopupMode::Downloading(_) => {
-            let mut work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0);
-            let x = work.right - POPUP_W - 16;
-            let y = work.bottom - POPUP_H - 16;
-            SetWindowPos(p_hwnd, HWND_TOPMOST, x, y, POPUP_W, POPUP_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            ShowWindow(p_hwnd, SW_SHOWNOACTIVATE);
-            InvalidateRect(p_hwnd, null(), 1);
-            if matches!(mode, PopupMode::Available(_)) {
-                SetTimer(p_hwnd, POPUP_TIMER_ID, 25_000, None);
+        _ => {
+            // Avoid stealing focus or flickering on every 1% download progress update.
+            let skip_reposition = was_visible && matches!(mode, PopupMode::Downloading { .. });
+            if !skip_reposition {
+                let centered = matches!(
+                    mode,
+                    PopupMode::Checking
+                        | PopupMode::Available { centered: true, .. }
+                        | PopupMode::Downloading { .. }
+                        | PopupMode::UpToDate
+                        | PopupMode::Error(_)
+                );
+                let mut work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0);
+                let (x, y) = if centered {
+                    (
+                        work.left + (work.right - work.left - POPUP_W) / 2,
+                        work.top + (work.bottom - work.top - POPUP_H) / 2,
+                    )
+                } else {
+                    (work.right - POPUP_W - 18, work.bottom - POPUP_H - 18)
+                };
+                let swp_flags = if centered { SWP_SHOWWINDOW } else { SWP_NOACTIVATE | SWP_SHOWWINDOW };
+                SetWindowPos(p_hwnd, HWND_TOPMOST, x, y, POPUP_W, POPUP_H, swp_flags);
+                if centered {
+                    ShowWindow(p_hwnd, SW_SHOW);
+                    SetForegroundWindow(p_hwnd);
+                } else {
+                    ShowWindow(p_hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            InvalidateRect(p_hwnd, null(), 0);
+
+            // Auto-dismiss only for non-centered background notices.
+            if matches!(mode, PopupMode::Available { centered: false, .. }) {
+                SetTimer(p_hwnd, POPUP_DISMISS_TIMER, 25_000, None);
             } else {
-                KillTimer(p_hwnd, POPUP_TIMER_ID);
+                KillTimer(p_hwnd, POPUP_DISMISS_TIMER);
+            }
+            // Animate indeterminate bar while checking or downloading with unknown total.
+            let need_anim = matches!(mode, PopupMode::Checking | PopupMode::Downloading { total: 0, .. });
+            if need_anim {
+                SetTimer(p_hwnd, POPUP_ANIM_TIMER, 55, None);
+            } else {
+                KillTimer(p_hwnd, POPUP_ANIM_TIMER);
             }
         }
     }
@@ -1284,38 +1524,28 @@ fn trigger_update_check(app: &Arc<AppState>, manual: bool) {
                     }
                     update_tray_icon(&app, true);
                     if should_notify {
-                        set_popup_mode(&app, PopupMode::Available(ver.clone()));
-                        show_balloon(
-                            &app,
-                            &format!("Доступен smart-t9 v{ver}"),
-                            "Кликни сюда или выбери «Обновиться» в меню трея — скачает и поставит за пару секунд.",
-                        );
+                        set_popup_mode(&app, PopupMode::Available { ver: ver.clone(), centered: manual });
+                        if !manual {
+                            show_balloon(
+                                &app,
+                                &format!("Доступен smart-t9 v{ver}"),
+                                "Кликни сюда или выбери «Обновиться» в меню трея.",
+                            );
+                        }
                     }
                 }
                 Ok(None) => {
                     if let Ok(mut slot) = app.available_update.lock() {
                         *slot = None;
                     }
-                    if manual {
-                        set_popup_mode(&app, PopupMode::Hidden);
-                    }
                     update_tray_icon(&app, true);
                     if manual {
-                        let title = wide(&format!("smart-t9 v{CURRENT_VERSION}"));
-                        let msg = wide(&format!("У тебя уже последняя версия (v{CURRENT_VERSION})."));
-                        unsafe {
-                            MessageBoxW(null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
-                        }
+                        set_popup_mode(&app, PopupMode::UpToDate);
                     }
                 }
                 Err(e) => {
                     if manual {
-                        set_popup_mode(&app, PopupMode::Hidden);
-                        let title = wide(&format!("smart-t9 v{CURRENT_VERSION}"));
-                        let msg = wide(&format!("Не удалось проверить обновления на GitHub:\n{e}"));
-                        unsafe {
-                            MessageBoxW(null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
-                        }
+                        set_popup_mode(&app, PopupMode::Error(e));
                     }
                 }
             }
@@ -1333,17 +1563,27 @@ fn start_update_install(app: &Arc<AppState>) {
     if app.updating.swap(true, Ordering::SeqCst) {
         return;
     }
-    set_popup_mode(app, PopupMode::Downloading(info.version.clone()));
+    let ver = info.version.clone();
+    set_popup_mode(
+        app,
+        PopupMode::Downloading { ver: ver.clone(), done: 0, total: 0, phase: "download" },
+    );
     let app = app.clone();
     let _ = thread::Builder::new()
         .name("smart-t9-update-apply".into())
         .spawn(move || {
-            show_balloon(
-                &app,
-                &format!("Обновление до v{}", info.version),
-                "Скачиваю новый smart-t9.exe с GitHub...",
-            );
-            match updater::download_and_launch_update(&info) {
+            let last_pct = std::cell::Cell::new(999i32);
+            let res = updater::download_and_launch_update_with_progress(&info, |phase, done, total| {
+                let pct = if total > 0 { ((done * 100) / total) as i32 } else { (done / (256 * 1024)) as i32 };
+                if phase != "download" || pct != last_pct.get() {
+                    last_pct.set(pct);
+                    set_popup_mode(
+                        &app,
+                        PopupMode::Downloading { ver: ver.clone(), done, total, phase },
+                    );
+                }
+            });
+            match res {
                 Ok(_) => {
                     let hwnd = app.tray_hwnd.load(Ordering::Relaxed) as HWND;
                     if !hwnd.is_null() {
@@ -1354,12 +1594,7 @@ fn start_update_install(app: &Arc<AppState>) {
                 }
                 Err(e) => {
                     app.updating.store(false, Ordering::SeqCst);
-                    set_popup_mode(&app, PopupMode::Hidden);
-                    let title = wide(&format!("smart-t9 v{CURRENT_VERSION}"));
-                    let msg = wide(&format!("Не удалось обновиться до v{}:\n{e}", info.version));
-                    unsafe {
-                        MessageBoxW(null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
-                    }
+                    set_popup_mode(&app, PopupMode::Error(e));
                 }
             }
         });
@@ -1740,6 +1975,8 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         updating: AtomicBool::new(false),
         popup_hwnd: AtomicIsize::new(0),
         popup_mode: Mutex::new(PopupMode::Hidden),
+        popup_hover: std::sync::atomic::AtomicU8::new(0),
+        popup_anim_step: AtomicU32::new(0),
         config: Mutex::new(cfg),
         user: Mutex::new(user),
         word: Mutex::new(LiveWord::new()),
@@ -1872,6 +2109,7 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
             null(),
         );
         if !p_hwnd.is_null() {
+            apply_win11_rounded_corners(p_hwnd);
             app.popup_hwnd.store(p_hwnd as isize, Ordering::Relaxed);
         }
 
