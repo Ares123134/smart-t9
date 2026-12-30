@@ -109,7 +109,9 @@ pub fn analyze_word(
     let (typed_score, typed_uni_opt, typed_char_lp) = model.score_word(norm, script, cfg.unigram_weight);
     let typed_has_uni = typed_uni_opt.is_some();
     let typed_is_morph = model.is_morph_word(norm);
-    let typed_known = typed_has_uni || typed_is_morph;
+    // In Russian, no valid word starts with `ь` or `ъ` — catches corpus-leaked typos like `ьы` (`ты`).
+    let invalid_ru_start = script == Script::Cyrillic && matches!(norm[0], 'ь' | 'ъ');
+    let typed_known = (typed_has_uni || typed_is_morph) && !invalid_ru_start;
 
     // Collect duplicate letter slots with suspiciously short hardware gap.
     let mut suspect_idx = [0u8; 16];
@@ -194,6 +196,7 @@ pub fn analyze_word(
     }
 
     let is_short = len <= cfg.short_word_guard_len;
+    let typed_uni_lp = typed_uni_opt.unwrap_or(-99.0);
     let mut best: Option<BestCand> = None;
 
     let consider = |best: &mut Option<BestCand>,
@@ -201,7 +204,8 @@ pub fn analyze_word(
                     kind: EditKind,
                     timing_bonus: f32,
                     channel_prior: f32,
-                    removed: &[u8]| {
+                    removed: &[u8],
+                    min_lp_override: Option<f32>| {
         if cand.is_empty() || cand.len() > MAX_WORD || cand == norm {
             return;
         }
@@ -223,19 +227,33 @@ pub fn analyze_word(
                 }
             }
             EditKind::Transpose | EditKind::Delete | EditKind::Substitute | EditKind::PhoneticSub | EditKind::Insert | EditKind::Vowel2 => {
-                if !cfg.autocorrect_typos || typed_known || !cand_has_uni {
+                if !cfg.autocorrect_typos || !cand_has_uni {
                     return;
                 }
-                // Short-word guard: protect slang (`вайб`, `спс`, `кста`, `чот`, `акк`, `прод`)
-                // while still allowing ultra-high-frequency fixes like `teh -> the`!
-                if is_short && cand_uni_lp < -7.5 {
-                    return;
+                if len == 2 {
+                    // Ultra-strict 2-letter guard: only fix structurally impossible starts (`ьы -> ты`)
+                    // or unknown/ultra-rare junk toward top-frequency words (`>= -7.0`) with a huge gap.
+                    let typed_suspicious = invalid_ru_start || !typed_known || typed_uni_lp < -13.5;
+                    if !typed_suspicious || cand_uni_lp < -7.0 || (cand_score - typed_score) < 8.0 {
+                        return;
+                    }
+                } else {
+                    if typed_known {
+                        return;
+                    }
+                    // Short-word guard: protect slang (`вайб`, `спс`, `кста`, `чот`, `акк`, `прод`)
+                    // while still allowing ultra-high-frequency fixes like `teh -> the`!
+                    if is_short && cand_uni_lp < -7.5 {
+                        return;
+                    }
                 }
                 // Never replace a plausible unknown word with an obscure low-freq corpus word
                 // (prevents `ротации -> нотации`, `фикшу -> фишку`, `превет -> ревет`!).
                 // For longer words (len >= 7) the edit-1 neighborhood is extremely sparse, so
                 // valid lower-frequency words (e.g. `заебался` count 28) stay recoverable.
-                let min_cand_lp = if len >= 7 {
+                let min_cand_lp = if let Some(ov) = min_lp_override {
+                    ov
+                } else if len >= 7 {
                     match kind {
                         EditKind::Vowel2 => -13.0,
                         _ => -16.8,
@@ -273,7 +291,7 @@ pub fn analyze_word(
             EditKind::Insert => cfg.min_gain_insert,
             EditKind::Vowel2 => cfg.min_gain_vowel2,
         };
-        let threshold = if is_short && !matches!(kind, EditKind::DoubleCollapse | EditKind::MultiCollapse) {
+        let threshold = if is_short && len > 2 && !matches!(kind, EditKind::DoubleCollapse | EditKind::MultiCollapse) {
             base_threshold + 2.5
         } else {
             base_threshold
@@ -317,7 +335,7 @@ pub fn analyze_word(
             tmp[..i].copy_from_slice(&norm[..i]);
             tmp[i..(len - 1)].copy_from_slice(&norm[(i + 1)..len]);
             let rem = [i as u8];
-            consider(&mut best, &tmp[..(len - 1)], EditKind::DoubleCollapse, bonus, 0.0, &rem);
+            consider(&mut best, &tmp[..(len - 1)], EditKind::DoubleCollapse, bonus, 0.0, &rem, None);
         }
     }
 
@@ -342,7 +360,7 @@ pub fn analyze_word(
             }
         }
         let avg_bonus = (bonus_sum / suspect_len as f32).min(6.0);
-        consider(&mut best, &tmp[..out_len], EditKind::MultiCollapse, avg_bonus, -0.15, &suspect_idx[..suspect_len]);
+        consider(&mut best, &tmp[..out_len], EditKind::MultiCollapse, avg_bonus, -0.15, &suspect_idx[..suspect_len], None);
     }
 
     {
@@ -371,14 +389,14 @@ pub fn analyze_word(
                     n1 += i + 1;
                     tmp[n1..(n1 + (len - j))].copy_from_slice(&norm[j..len]);
                     n1 += len - j;
-                    consider(&mut best, &tmp[..n1], EditKind::MultiCollapse, bonus, -0.1, &rem[..rl]);
+                    consider(&mut best, &tmp[..n1], EditKind::MultiCollapse, bonus, -0.1, &rem[..rl], None);
                     // Collapse run to 2 chars (`класссик` -> `классик`)
                     let mut n2 = 0usize;
                     tmp[..=(i + 1)].copy_from_slice(&norm[..=(i + 1)]);
                     n2 += i + 2;
                     tmp[n2..(n2 + (len - j))].copy_from_slice(&norm[j..len]);
                     n2 += len - j;
-                    consider(&mut best, &tmp[..n2], EditKind::MultiCollapse, bonus, -0.1, &rem[1..rl]);
+                    consider(&mut best, &tmp[..n2], EditKind::MultiCollapse, bonus, -0.1, &rem[1..rl], None);
                 }
             }
             i = j;
@@ -386,7 +404,37 @@ pub fn analyze_word(
     }
 
     // ------------------------------------------------------------------
-    // 3..7. General typos (only if autocorrect on AND word is genuinely unknown)
+    // 2b. Targeted 2-letter neighbor/transpose recovery (`ьы -> ты`, `ьо -> то`)
+    //     Only fires when typed word is impossible (`ь`/`ъ` start) or unknown/ultra-rare,
+    //     and candidate is a top-frequency word (`>= -7.0`, enforced in `consider`).
+    // ------------------------------------------------------------------
+    if cfg.autocorrect_typos && len == 2 && (invalid_ru_start || !typed_known || typed_uni_lp < -13.5) {
+        let alphabet = model.alphabet_for(script);
+        tmp[..2].copy_from_slice(norm);
+        if norm[0] != norm[1] {
+            tmp.swap(0, 1);
+            if model.lookup_word_logp(&tmp[..2], script).is_some() {
+                consider(&mut best, &tmp[..2], EditKind::Transpose, 0.0, -1.5, &[], None);
+            }
+            tmp.swap(0, 1);
+        }
+        let mut adj = [0 as char; 12];
+        for i in 0..2 {
+            let n_adj = fill_adjacent_keys(norm[i], alphabet, &mut adj);
+            let orig_c = norm[i];
+            for &nb in &adj[..n_adj] {
+                tmp[i] = nb;
+                if model.lookup_word_logp(&tmp[..2], script).is_some() {
+                    let prior = if invalid_ru_start && i == 0 { -1.2 } else { -2.8 };
+                    consider(&mut best, &tmp[..2], EditKind::Substitute, 0.0, prior, &[], None);
+                }
+            }
+            tmp[i] = orig_c;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 3..8. General typos (only if autocorrect on AND word is genuinely unknown)
     // ------------------------------------------------------------------
     if cfg.autocorrect_typos && !typed_known && len >= 3 && len <= 24 {
         let alphabet = model.alphabet_for(script);
@@ -399,12 +447,13 @@ pub fn analyze_word(
             }
             tmp.swap(i, i + 1);
             if model.lookup_word_logp(&tmp[..len], script).is_some() {
-                consider(&mut best, &tmp[..len], EditKind::Transpose, 0.0, -1.4, &[]);
+                consider(&mut best, &tmp[..len], EditKind::Transpose, 0.0, -1.4, &[], None);
             }
             tmp.swap(i, i + 1);
         }
 
-        // 4. Single deletion (`привкет` -> `привет`); strong boundary penalty blocks `превет -> ревет`, `вайб -> вай`.
+        // 4. Single deletion (`привкет` -> `привет`); strong boundary guards stop `превет -> ревет`,
+        //    `абалдеть -> балдеть`, `заебали -> заебал`, and `нормас -> норма`.
         for i in 0..len {
             if i > 0 && norm[i] == norm[i - 1] {
                 continue;
@@ -412,11 +461,10 @@ pub fn analyze_word(
             tmp[..i].copy_from_slice(&norm[..i]);
             tmp[i..(len - 1)].copy_from_slice(&norm[(i + 1)..len]);
             if let Some(cand_lp) = model.lookup_word_logp(&tmp[..(len - 1)], script) {
-                // Avoid chopping off trailing letters (often valid Russian plural/case endings
-                // on slang/unseen words, e.g. `заебали -> заебал`, `нормас -> норма`).
-                if !(i == len - 1 && cand_lp < -10.5) {
-                    let prior = if i == 0 || i == len - 1 { -6.5 } else { -3.0 };
-                    consider(&mut best, &tmp[..(len - 1)], EditKind::Delete, 0.0, prior, &[]);
+                let is_edge = i == 0 || i == len - 1;
+                if !(is_edge && cand_lp < -10.5) {
+                    let prior = if is_edge { -8.0 } else { -3.0 };
+                    consider(&mut best, &tmp[..(len - 1)], EditKind::Delete, 0.0, prior, &[], None);
                 }
             }
         }
@@ -429,9 +477,12 @@ pub fn analyze_word(
             let orig_c = norm[i];
             for &nb in &adj[..n_adj] {
                 tmp[i] = nb;
-                if model.lookup_word_logp(&tmp[..len], script).is_some() {
-                    let prior = if i == 0 { -3.4 } else { -2.4 };
-                    consider(&mut best, &tmp[..len], EditKind::Substitute, 0.0, prior, &[]);
+                if let Some(cand_lp) = model.lookup_word_logp(&tmp[..len], script) {
+                    // Guard word-initial consonant/letter flips into rarer corpus words (`челик -> велик`).
+                    if !(i == 0 && !invalid_ru_start && cand_lp < -10.0) {
+                        let prior = if i == 0 { -3.4 } else { -2.4 };
+                        consider(&mut best, &tmp[..len], EditKind::Substitute, 0.0, prior, &[], None);
+                    }
                 }
             }
             tmp[i] = orig_c;
@@ -455,18 +506,20 @@ pub fn analyze_word(
                     let block_ending = i == len - 1 && !matches!((orig_c, alt), ('а', 'я')) && cand_lp < -10.5;
                     if !block_initial && !block_ending {
                         let prior = if i == 0 { -4.2 } else { -2.2 };
-                        consider(&mut best, &tmp[..len], EditKind::PhoneticSub, 0.0, prior, &[]);
+                        consider(&mut best, &tmp[..len], EditKind::PhoneticSub, 0.0, prior, &[], None);
                     }
                 }
             }
             tmp[i] = orig_c;
         }
 
-        // 7. Single insertion (`првет` -> `привет`, `отуда` -> `оттуда`, `група` -> `группа`, `нормално` -> `нормально`)
+        // 7. Single insertion (`првет` -> `привет`, `отуда` -> `оттуда`, `група` -> `группа`,
+        //    `пиорас`/`пдорас`/`пидрас`/`пидаас` -> `пидорас`/`пидарас`).
         if len + 1 <= MAX_WORD {
             for i in 0..=len {
                 tmp[..i].copy_from_slice(&norm[..i]);
                 tmp[(i + 1)..(len + 1)].copy_from_slice(&norm[i..len]);
+                let is_mid_dead_word = len >= 6 && i > 0 && i < len && typed_score < -28.0;
                 for &ch in alphabet {
                     if i >= 2 && norm[i - 1] == ch && norm[i - 2] == ch {
                         continue;
@@ -481,7 +534,12 @@ pub fn analyze_word(
                         } else {
                             -2.6
                         };
-                        consider(&mut best, &tmp[..(len + 1)], EditKind::Insert, 0.0, prior, &[]);
+                        let min_lp_ov = if is_mid_dead_word {
+                            Some(if len >= 7 { -16.8 } else { -16.0 })
+                        } else {
+                            None
+                        };
+                        consider(&mut best, &tmp[..(len + 1)], EditKind::Insert, 0.0, prior, &[], min_lp_ov);
                     }
                 }
             }
@@ -511,7 +569,7 @@ pub fn analyze_word(
                         tmp[pa] = v_alt[a];
                         tmp[pb] = v_alt[b];
                         if model.lookup_word_logp(&tmp[..len], script).is_some() {
-                            consider(&mut best, &tmp[..len], EditKind::Vowel2, 0.0, -3.5, &[]);
+                            consider(&mut best, &tmp[..len], EditKind::Vowel2, 0.0, -3.5, &[], None);
                         }
                         tmp[pa] = norm[pa];
                         tmp[pb] = norm[pb];

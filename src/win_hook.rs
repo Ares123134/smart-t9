@@ -49,10 +49,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, LoadImageW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowsHookExW, TrackPopupMenu, TranslateMessage,
-    UnhookWindowsHookEx, GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, ICONINFO, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetClipCursor, GetCursorInfo, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsZoomed,
+    LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CURSORINFO, CURSOR_SHOWING,
+    GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, ICONINFO, IDC_IBEAM, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
     LR_DEFAULTCOLOR, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL,
     WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
@@ -74,6 +75,7 @@ const ID_TOGGLE_AUTOSTART: usize = 1010;
 const ID_UNINSTALL: usize = 1011;
 const ID_CHECK_UPDATES: usize = 1012;
 const ID_APPLY_UPDATE: usize = 1013;
+const ID_TOGGLE_GAME_CHAT: usize = 1014;
 
 const OUR_EXTRA_INFO: usize = 0x5354_3956_324D_4147; // "ST9V2MAG"
 
@@ -95,6 +97,8 @@ struct LiveWord {
     vks: Vec<u8>,
     gaps_ms: Vec<u32>,
     dirty: bool,
+    had_overlap: bool,
+    max_hold_ms: u32,
     last_hwnd: isize,
     last_fix: Option<UndoRecord>,
 }
@@ -114,6 +118,8 @@ impl LiveWord {
             vks: Vec::with_capacity(40),
             gaps_ms: Vec::with_capacity(40),
             dirty: false,
+            had_overlap: false,
+            max_hold_ms: 0,
             last_hwnd: 0,
             last_fix: None,
         }
@@ -124,6 +130,8 @@ impl LiveWord {
         self.vks.clear();
         self.gaps_ms.clear();
         self.dirty = false;
+        self.had_overlap = false;
+        self.max_hold_ms = 0;
     }
 
     fn clear_all(&mut self) {
@@ -154,6 +162,7 @@ struct AppState {
     autocorrect: AtomicBool,
     hard_block: AtomicBool,
     fullscreen_bypass: AtomicBool,
+    smart_game_chat: AtomicBool,
     check_updates: AtomicBool,
     debug_log: AtomicBool,
     running: AtomicBool,
@@ -289,12 +298,67 @@ fn query_exe_name_lower(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn is_hwnd_excluded(app: &AppState, hwnd: HWND) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowMode {
+    Normal,
+    GameChatGate,
+    Excluded,
+}
+
+#[derive(Clone, Copy)]
+struct GameChatProbe {
+    cursor_showing: bool,
+    is_ibeam: bool,
+    cursor_locked_tiny: bool,
+}
+
+fn probe_game_chat_state() -> GameChatProbe {
+    unsafe {
+        let mut ci: CURSORINFO = std::mem::zeroed();
+        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        let ok = GetCursorInfo(&mut ci) != 0;
+        let cursor_showing = ok && (ci.flags & CURSOR_SHOWING) != 0;
+        let ibeam = LoadCursorW(null_mut(), IDC_IBEAM);
+        let is_ibeam = cursor_showing && !ibeam.is_null() && ci.hCursor == ibeam;
+        let mut cr: RECT = std::mem::zeroed();
+        let cursor_locked_tiny = GetClipCursor(&mut cr) != 0
+            && (cr.right - cr.left) <= 16
+            && (cr.bottom - cr.top) <= 16;
+        GameChatProbe {
+            cursor_showing,
+            is_ibeam,
+            cursor_locked_tiny,
+        }
+    }
+}
+
+/// Pure gate decision for experimental zero-injection game-chat mode (unit-tested in CLI).
+pub fn game_chat_allows(
+    cursor_showing: bool,
+    cursor_locked_tiny: bool,
+    is_ibeam: bool,
+    had_overlap: bool,
+    max_hold_ms: u32,
+    posterior_gain: f32,
+) -> bool {
+    if !cursor_showing || cursor_locked_tiny || had_overlap {
+        return false;
+    }
+    let max_allowed_hold = if is_ibeam { 350 } else { 220 };
+    if max_hold_ms >= max_allowed_hold {
+        return false;
+    }
+    let min_gain = if is_ibeam { 4.0 } else { 6.0 };
+    posterior_gain >= min_gain
+}
+
+fn window_mode(app: &AppState, hwnd: HWND) -> WindowMode {
     let hval = hwnd as isize;
     if hval == 0 {
-        return true;
+        return WindowMode::Excluded;
     }
     let fs_bypass = app.fullscreen_bypass.load(Ordering::Relaxed);
+    let game_chat = app.smart_game_chat.load(Ordering::Relaxed);
     let mut cache_hit = false;
     let mut cached_excluded = false;
     if let Ok(cache) = app.hwnd_cache.lock() {
@@ -303,21 +367,33 @@ fn is_hwnd_excluded(app: &AppState, hwnd: HWND) -> bool {
             cached_excluded = cache.excluded;
         }
     }
-    if cache_hit {
-        return cached_excluded || (fs_bypass && app.is_fullscreen.load(Ordering::Relaxed));
-    }
-    let exe = query_exe_name_lower(hwnd);
-    let excluded = match (&exe, app.config.lock()) {
-        (Some(name), Ok(cfg)) => cfg.is_excluded_exe(name),
-        _ => false,
+    let (excluded, fullscreen) = if cache_hit {
+        (cached_excluded, fs_bypass && app.is_fullscreen.load(Ordering::Relaxed))
+    } else {
+        let exe = query_exe_name_lower(hwnd);
+        let exc = match (&exe, app.config.lock()) {
+            (Some(name), Ok(cfg)) => cfg.is_excluded_exe(name),
+            _ => false,
+        };
+        let fs = fs_bypass && is_foreground_fullscreen(hwnd);
+        app.is_fullscreen.store(fs, Ordering::Relaxed);
+        if let Ok(mut cache) = app.hwnd_cache.lock() {
+            cache.hwnd = hval;
+            cache.excluded = exc;
+        }
+        (exc, fs)
     };
-    let fullscreen = fs_bypass && is_foreground_fullscreen(hwnd);
-    app.is_fullscreen.store(fullscreen, Ordering::Relaxed);
-    if let Ok(mut cache) = app.hwnd_cache.lock() {
-        cache.hwnd = hval;
-        cache.excluded = excluded;
+    if excluded {
+        WindowMode::Excluded
+    } else if fullscreen {
+        if game_chat {
+            WindowMode::GameChatGate
+        } else {
+            WindowMode::Excluded
+        }
+    } else {
+        WindowMode::Normal
     }
-    excluded || fullscreen
 }
 
 #[inline]
@@ -461,9 +537,9 @@ fn send_replace_sync(backspaces: usize, text: &str, delim: &Delim) {
     }
 }
 
-fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim) -> bool {
+fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode: bool, ev_time_ms: u32) -> bool {
     let hval = hwnd as isize;
-    let (original, vks, gaps, dirty) = {
+    let (original, vks, gaps, dirty, had_overlap, mut max_hold_ms) = {
         let Ok(mut w) = app.word.lock() else { return false };
         if w.last_hwnd != hval || w.chars.is_empty() {
             w.clear_word();
@@ -474,13 +550,30 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim) -> bool {
         let vks = w.vks.clone();
         let gaps = w.gaps_ms.clone();
         let dirty = w.dirty;
+        let overlap = w.had_overlap;
+        let max_h = w.max_hold_ms;
         w.clear_word();
-        (orig, vks, gaps, dirty)
+        (orig, vks, gaps, dirty, overlap, max_h)
     };
 
     if dirty {
         return false;
     }
+
+    let chat_probe = if game_chat_mode {
+        for &k in &vks {
+            if app.timing.is_key_down(k) {
+                max_hold_ms = max_hold_ms.max(app.timing.key_hold_ms(k, ev_time_ms));
+            }
+        }
+        let p = probe_game_chat_state();
+        if !p.cursor_showing || p.cursor_locked_tiny {
+            return false;
+        }
+        Some(p)
+    } else {
+        None
+    };
 
     // For `.` after Latin words, skip so filenames/domains (`config.ini`, `example.com`) stay intact.
     if matches!(delim, Delim::Char('.')) && original.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -498,6 +591,11 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim) -> bool {
     };
 
     if let Some(corr) = result.correction {
+        if let Some(p) = chat_probe {
+            if !game_chat_allows(p.cursor_showing, p.cursor_locked_tiny, p.is_ibeam, had_overlap, max_hold_ms, corr.posterior_gain) {
+                return false;
+            }
+        }
         let is_collapse = matches!(corr.kind, EditKind::DoubleCollapse | EditKind::MultiCollapse);
         if is_collapse {
             app.total_chatter_collapses.fetch_add(1, Ordering::Relaxed);
@@ -515,8 +613,8 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim) -> bool {
 
         if app.debug_log.load(Ordering::Relaxed) {
             eprintln!(
-                "[smart-t9] FIX '{}' -> '{}' ({:?}, post={:.2}, timing={:.2})",
-                corr.original, corr.fixed, corr.kind, corr.posterior_gain, corr.timing_bonus
+                "[smart-t9] FIX '{}' -> '{}' ({:?}, post={:.2}, timing={:.2}, game_chat={})",
+                corr.original, corr.fixed, corr.kind, corr.posterior_gain, corr.timing_bonus, game_chat_mode
             );
         }
 
@@ -542,9 +640,9 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim) -> bool {
         return true;
     }
 
-    // Only learn UNKNOWN words into `accept_slots`, and only when autocorrect is actually ON
-    // (prevents polluting the table with `привет`/`что` or whitelisting typos in chatter-only mode!).
-    if cfg_snapshot.autocorrect_typos && !result.typed_known && original.chars().count() >= 2 {
+    // Only learn UNKNOWN words into `accept_slots` outside game-chat gate (never pollute with WASD!),
+    // and only when autocorrect is actually ON.
+    if !game_chat_mode && cfg_snapshot.autocorrect_typos && !result.typed_known && original.chars().count() >= 2 {
         let mut norm = [0 as char; 40];
         let mut n = 0usize;
         for c in original.chars() {
@@ -600,6 +698,16 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     if is_up_msg {
+        if app.is_fullscreen.load(Ordering::Relaxed) && app.smart_game_chat.load(Ordering::Relaxed) {
+            let hold = app.timing.key_hold_ms(vk, ev_time_ms);
+            if hold > 0 {
+                if let Ok(mut w) = app.word.lock() {
+                    if w.vks.contains(&vk) {
+                        w.max_hold_ms = w.max_hold_ms.max(hold);
+                    }
+                }
+            }
+        }
         app.timing.on_keyup(vk, ev_time_ms);
         return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
     }
@@ -612,12 +720,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     let hwnd = GetForegroundWindow();
-    if is_hwnd_excluded(app, hwnd) {
+    let wmode = window_mode(app, hwnd);
+    if wmode == WindowMode::Excluded {
         if let Ok(mut w) = app.word.lock() {
             w.clear_all();
         }
         return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
     }
+    let game_chat_mode = wmode == WindowMode::GameChatGate;
 
     // Track focus change & clear stuck `is_down` flags across app switches.
     let hval = hwnd as isize;
@@ -693,7 +803,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     let space_allowed = app.config.lock().map(|c| c.chatter_block_space).unwrap_or(false);
-    let allow_block = app.hard_block.load(Ordering::Relaxed)
+    // Never hard-block movement/gameplay keys while inside fullscreen game-chat gate.
+    let allow_block = !game_chat_mode
+        && app.hard_block.load(Ordering::Relaxed)
         && !is_never_block_vk(vk)
         && (vk as u16 != VK_SPACE || space_allowed);
 
@@ -706,13 +818,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
 
     if vk as u16 == VK_SPACE {
-        if handle_word_boundary(app, hwnd, Delim::Space) {
+        if handle_word_boundary(app, hwnd, Delim::Space, game_chat_mode, ev_time_ms) {
             return 1;
         }
         return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
     }
     if vk as u16 == VK_RETURN {
-        if handle_word_boundary(app, hwnd, Delim::Return) {
+        if handle_word_boundary(app, hwnd, Delim::Return, game_chat_mode, ev_time_ms) {
             return 1;
         }
         return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
@@ -730,6 +842,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if let Ok(mut w) = app.word.lock() {
             w.last_fix = None;
             if w.chars.len() < 40 {
+                if game_chat_mode && !dec.is_repeat && w.vks.iter().any(|&p| p != vk && app.timing.is_key_down(p)) {
+                    w.had_overlap = true;
+                }
                 w.chars.push(ch);
                 w.vks.push(vk);
                 w.gaps_ms.push(dec.gap_ms.unwrap_or(999));
@@ -738,7 +853,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             }
         }
     } else if matches!(ch, ',' | '!' | '?' | ';' | ':' | ')' | ']' | '"' | '.') {
-        if handle_word_boundary(app, hwnd, Delim::Char(ch)) {
+        if handle_word_boundary(app, hwnd, Delim::Char(ch), game_chat_mode, ev_time_ms) {
             return 1;
         }
     } else if let Ok(mut w) = app.word.lock() {
@@ -1038,7 +1153,7 @@ fn show_stats_dialog(app: &AppState) {
         "smart-t9 v{CURRENT_VERSION} — статистика\n\n\
          RAM (Working Set): {:.2} МБ\n\
          Модель: {:.2} МБ ({} char n-gram, {} слов, {:.2} МБ morph)\n\
-         Пауза для полноэкранной игры сейчас: {}\n\n\
+         Полноэкранная игра сейчас: {} (чат-гейт: {})\n\n\
          Срезано двойных нажатий: {}\n\
          Самооткатов порога: {}\n\
          Убрано лишних повторов букв: {}\n\
@@ -1051,6 +1166,7 @@ fn show_stats_dialog(app: &AppState) {
         model_stats.word_entries,
         model_stats.bloom_bytes as f64 / (1024.0 * 1024.0),
         if app.is_fullscreen.load(Ordering::Relaxed) { "да" } else { "нет" },
+        if app.smart_game_chat.load(Ordering::Relaxed) { "вкл" } else { "выкл" },
         blocked,
         backoffs,
         collapses,
@@ -1073,6 +1189,7 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
     let active = app.enabled.load(Ordering::Relaxed);
     let typos = app.autocorrect.load(Ordering::Relaxed);
     let hard = app.hard_block.load(Ordering::Relaxed);
+    let game_chat = app.smart_game_chat.load(Ordering::Relaxed);
     let autostart = install::autostart_enabled();
     let avail_ver = app
         .available_update
@@ -1104,6 +1221,8 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
         AppendMenuW(sub, MF_STRING | if typos { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_TYPOS, l_ty.as_ptr());
         let l_hb = wide("Убирать двойные нажатия");
         AppendMenuW(sub, MF_STRING | if hard { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_HARD_BLOCK, l_hb.as_ptr());
+        let l_gc = wide("Чат в играх (эксперимент)");
+        AppendMenuW(sub, MF_STRING | if game_chat { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_GAME_CHAT, l_gc.as_ptr());
         AppendMenuW(sub, MF_SEPARATOR, 0, null());
         let l_st = wide("Статистика...");
         AppendMenuW(sub, MF_STRING, ID_SHOW_STATS, l_st.as_ptr());
@@ -1152,6 +1271,14 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
             }
             persist_config_async(app);
         }
+        ID_TOGGLE_GAME_CHAT => {
+            let next = !app.smart_game_chat.load(Ordering::Relaxed);
+            app.smart_game_chat.store(next, Ordering::Relaxed);
+            if let Ok(mut c) = app.config.lock() {
+                c.smart_game_chat = next;
+            }
+            persist_config_async(app);
+        }
         ID_SHOW_STATS | ID_STATUS => show_stats_dialog(app),
         ID_OPEN_CONFIG => {
             let op = wide("open");
@@ -1164,6 +1291,7 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
             app.autocorrect.store(new_cfg.autocorrect_typos, Ordering::Relaxed);
             app.hard_block.store(new_cfg.chatter_hard_block, Ordering::Relaxed);
             app.fullscreen_bypass.store(new_cfg.fullscreen_bypass, Ordering::Relaxed);
+            app.smart_game_chat.store(new_cfg.smart_game_chat, Ordering::Relaxed);
             app.check_updates.store(new_cfg.check_updates, Ordering::Relaxed);
             app.timing.update_bounds(new_cfg.chatter_initial_ms, new_cfg.chatter_max_block_ms);
             if let Ok(mut c) = app.config.lock() {
@@ -1285,6 +1413,7 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         autocorrect: AtomicBool::new(cfg.autocorrect_typos),
         hard_block: AtomicBool::new(cfg.chatter_hard_block),
         fullscreen_bypass: AtomicBool::new(cfg.fullscreen_bypass),
+        smart_game_chat: AtomicBool::new(cfg.smart_game_chat),
         check_updates: AtomicBool::new(cfg.check_updates),
         debug_log: AtomicBool::new(cfg.debug_log),
         running: AtomicBool::new(true),

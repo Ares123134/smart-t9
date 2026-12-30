@@ -294,6 +294,21 @@ impl KeyTimingTracker {
         }
     }
 
+    #[inline]
+    pub fn is_key_down(&self, vk: u8) -> bool {
+        self.is_down[vk as usize].load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn key_hold_ms(&self, vk: u8, up_time_ms: u32) -> u32 {
+        let down = self.last_keydown_ms[vk as usize].load(Ordering::Relaxed);
+        if down == 0 {
+            return 0;
+        }
+        let d = up_time_ms.wrapping_sub(down);
+        if d > (1u32 << 31) { 0 } else { d.min(10_000) }
+    }
+
     fn decay_key(&self, i: usize) {
         let s = self.short_bounces[i].load(Ordering::Relaxed);
         let n = self.normal_taps[i].load(Ordering::Relaxed);

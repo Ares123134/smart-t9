@@ -329,6 +329,24 @@ fn cmd_test(args: &[String]) {
         ("заебвлся", 160, "заебался", "slang_zaebalsya_adj"),
         ("заеблся", 160, "заебался", "slang_zaebalsya_miss_a"),
         ("опробывать", 160, "опробовать", "ru_oprobovat"),
+        // 3d. v0.4.0: 2-letter `ь`/`ъ` start + 6-letter dead-word mid insert + edge FP fixes
+        ("ьы", 160, "ты", "ru_2letter_soft_ty"),
+        ("ьо", 160, "то", "ru_2letter_soft_to"),
+        ("хз", 160, "хз", "ru_2letter_hz_keep"),
+        ("пж", 160, "пж", "ru_2letter_pj_keep"),
+        ("ок", 160, "ок", "ru_2letter_ok_keep"),
+        ("мб", 160, "мб", "ru_2letter_mb_keep"),
+        ("ща", 160, "ща", "ru_2letter_scha_keep"),
+        ("чз", 160, "чз", "ru_2letter_chz_keep"),
+        ("шо", 160, "шо", "ru_2letter_sho_keep"),
+        ("пиорас", 160, "пидорас", "slang_pidoras_miss_d"),
+        ("пдорас", 160, "пидорас", "slang_pidoras_miss_i"),
+        ("пидаас", 160, "пидарас", "slang_pidaras_miss_r"),
+        ("пидорас", 160, "пидорас", "slang_pidoras_keep"),
+        ("пидарас", 160, "пидарас", "slang_pidaras_keep"),
+        ("абалдеть", 160, "абалдеть", "edge_fp_abaldet_keep"),
+        ("нормас", 160, "нормас", "edge_fp_normas_keep"),
+        ("челик", 160, "челик", "edge_fp_chelik_keep"),
         // 4. Transpositions, missing/extra, adjacent-key, missing doubles
         ("пирвет", 160, "привет", "ru_transpose"),
         ("првиет", 160, "привет", "ru_transpose"),
@@ -558,18 +576,25 @@ fn cmd_test(args: &[String]) {
         kt_laugh.key_snapshot_sorted().into_iter().map(|k| (k.vk, k.block_ms, k.short_bounces)).collect::<Vec<_>>()
     );
 
-    // F. Updater semver + FIPS 180-4 SHA-256 checks
-    assert!(smart_t9::updater::is_newer_version("v0.3.1", "0.3.0"));
+    // F. Updater semver + FIPS 180-4 SHA-256 + Game-Chat Gate checks
+    assert!(smart_t9::updater::is_newer_version("v0.4.0", "0.3.0"));
     assert!(smart_t9::updater::is_newer_version("0.10.0", "0.3.9"));
-    assert!(!smart_t9::updater::is_newer_version("v0.3.0", "0.3.0"));
+    assert!(!smart_t9::updater::is_newer_version("v0.4.0", "0.4.0"));
     assert!(!smart_t9::updater::is_newer_version("v0.2.9", "0.3.0"));
     assert_eq!(
         smart_t9::updater::sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+    assert!(!win_hook::game_chat_allows(false, false, false, false, 80, 15.0)); // hidden cursor = 3D camera
+    assert!(!win_hook::game_chat_allows(true, true, true, false, 80, 15.0));   // locked clip = 3D camera
+    assert!(!win_hook::game_chat_allows(true, false, false, true, 80, 15.0));  // W+A overlap
+    assert!(!win_hook::game_chat_allows(true, false, false, false, 300, 15.0)); // held movement key
+    assert!(!win_hook::game_chat_allows(true, false, false, false, 90, 4.5));  // weak gain without I-beam
+    assert!(win_hook::game_chat_allows(true, false, false, false, 90, 8.0));   // clean chat tap + visible cursor
+    assert!(win_hook::game_chat_allows(true, false, true, false, 280, 4.5));   // I-beam cursor over chat box
 
     println!(
-        "\nResult: {}/{} passed ({} failed) | load={:.1}ms | RAM={:.2} MB | undo-iso=OK | healthy-aging=OK | wrap=OK | laugh-guard=OK | chatter-adapt={}->{}ms | persist=OK | updater=OK",
+        "\nResult: {}/{} passed ({} failed) | load={:.1}ms | RAM={:.2} MB | undo-iso=OK | healthy-aging=OK | wrap=OK | laugh-guard=OK | chatter-adapt={}->{}ms | persist=OK | updater=OK | game-chat-gate=OK",
         pass,
         cases.len(),
         fail,
