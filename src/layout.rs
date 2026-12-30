@@ -1,5 +1,5 @@
-//! Physical keyboard geometry (ЙЦУКЕН / QWERTY) and generic phonetic/vowel
-//! confusion classes (NO hardcoded words) with zero-allocation stack APIs.
+//! Physical keyboard geometry (ЙЦУКЕН / QWERTY) and phonetic/vowel
+//! confusion classes with zero-allocation stack APIs (no hardcoded word lists).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Script {
@@ -100,7 +100,7 @@ pub fn fill_adjacent_keys(c: char, alphabet: &[char], out: &mut [char; 12]) -> u
     n
 }
 
-/// Generic phonetic / unstressed-vowel / voicing confusion partners (zero words hardcoded).
+/// Generic phonetic, unstressed-vowel, and voicing confusion partners.
 #[inline]
 pub fn phonetic_confusions(c: char, script: Script) -> &'static [char] {
     match script {

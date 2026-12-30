@@ -27,10 +27,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const VALUE_NAME: &str = "SmartT9";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const DETACHED_PROCESS: u32 = 0x0000_0008;
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
@@ -137,7 +137,7 @@ fn msgbox(title: &str, text: &str, flags: u32) {
 }
 
 /// Handles `--uninstall`, `--no-install`, `--install-silent`, and normal first-run self-install.
-/// Returns `Ok(true)` if the caller should exit immediately, `Ok(false)` to start the tray daemon.
+/// Returns `true` if the caller should exit immediately, `false` to start the tray daemon.
 pub fn handle_cli_or_install() -> bool {
     let args: Vec<String> = env::args().skip(1).collect();
     let flag_uninstall = args.iter().any(|a| a == "--uninstall");
@@ -205,17 +205,26 @@ pub fn handle_cli_or_install() -> bool {
 }
 
 fn schedule_folder_delete(dir: &Path) {
-    let script = format!("ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.to_string_lossy());
+    let path_str = dir.to_string_lossy();
+    if path_str.contains('"') {
+        return;
+    }
+    // Use /S with raw_arg so cmd.exe strips the outer quote pair cleanly on paths with spaces.
+    let raw = format!("/D /S /C \"ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{path_str}\"\"");
     let _ = Command::new("cmd")
-        .args(["/C", &script])
+        .raw_arg(&raw)
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn();
 }
 
-pub fn uninstall_from_tray(hwnd: HWND) -> bool {
+/// Prompts the user to confirm removal, disables autostart, schedules cleanup, and destroys `hwnd`.
+///
+/// # Safety
+/// `hwnd` must be a valid window handle owned by the calling thread (or null).
+pub unsafe fn uninstall_from_tray(hwnd: HWND) -> bool {
     let wt = wide("smart-t9 — удаление");
     let wm = wide("Удалить smart-t9 с компьютера и убрать из автозагрузки?");
-    let ans = unsafe { MessageBoxW(null_mut(), wm.as_ptr(), wt.as_ptr(), MB_YESNO | MB_ICONQUESTION) };
+    let ans = MessageBoxW(null_mut(), wm.as_ptr(), wt.as_ptr(), MB_YESNO | MB_ICONQUESTION);
     if ans != IDYES {
         return false;
     }
@@ -223,8 +232,6 @@ pub fn uninstall_from_tray(hwnd: HWND) -> bool {
     if is_running_from_install_dir() {
         schedule_folder_delete(&install_dir());
     }
-    unsafe {
-        DestroyWindow(hwnd);
-    }
+    DestroyWindow(hwnd);
     true
 }

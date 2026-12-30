@@ -151,15 +151,15 @@ impl Config {
                 "smart_game_chat" => if let Some(b) = parse_bool(val) { self.smart_game_chat = b; },
                 "check_updates" => if let Some(b) = parse_bool(val) { self.check_updates = b; },
                 "debug_log" => if let Some(b) = parse_bool(val) { self.debug_log = b; },
-                "min_gain_collapse" => if let Ok(n) = val.parse::<f32>() { self.min_gain_collapse = n.clamp(0.1, 15.0); },
-                "min_gain_collapse_timed" => if let Ok(n) = val.parse::<f32>() { self.min_gain_collapse_timed = n.clamp(-2.0, 10.0); },
-                "min_gain_transpose" => if let Ok(n) = val.parse::<f32>() { self.min_gain_transpose = n.clamp(0.5, 15.0); },
-                "min_gain_delete" => if let Ok(n) = val.parse::<f32>() { self.min_gain_delete = n.clamp(0.5, 15.0); },
-                "min_gain_substitute" => if let Ok(n) = val.parse::<f32>() { self.min_gain_substitute = n.clamp(0.5, 15.0); },
-                "min_gain_phonetic" => if let Ok(n) = val.parse::<f32>() { self.min_gain_phonetic = n.clamp(0.5, 15.0); },
-                "min_gain_insert" => if let Ok(n) = val.parse::<f32>() { self.min_gain_insert = n.clamp(0.5, 15.0); },
-                "min_gain_vowel2" => if let Ok(n) = val.parse::<f32>() { self.min_gain_vowel2 = n.clamp(1.0, 20.0); },
-                "unigram_weight" => if let Ok(n) = val.parse::<f32>() { self.unigram_weight = n.clamp(0.0, 0.99); },
+                "min_gain_collapse" => if let Some(n) = parse_finite_f32(val, 0.1, 15.0) { self.min_gain_collapse = n; },
+                "min_gain_collapse_timed" => if let Some(n) = parse_finite_f32(val, -2.0, 10.0) { self.min_gain_collapse_timed = n; },
+                "min_gain_transpose" => if let Some(n) = parse_finite_f32(val, 0.5, 15.0) { self.min_gain_transpose = n; },
+                "min_gain_delete" => if let Some(n) = parse_finite_f32(val, 0.5, 15.0) { self.min_gain_delete = n; },
+                "min_gain_substitute" => if let Some(n) = parse_finite_f32(val, 0.5, 15.0) { self.min_gain_substitute = n; },
+                "min_gain_phonetic" => if let Some(n) = parse_finite_f32(val, 0.5, 15.0) { self.min_gain_phonetic = n; },
+                "min_gain_insert" => if let Some(n) = parse_finite_f32(val, 0.5, 15.0) { self.min_gain_insert = n; },
+                "min_gain_vowel2" => if let Some(n) = parse_finite_f32(val, 1.0, 20.0) { self.min_gain_vowel2 = n; },
+                "unigram_weight" => if let Some(n) = parse_finite_f32(val, 0.0, 0.99) { self.unigram_weight = n; },
                 "short_word_guard_len" => if let Ok(n) = val.parse::<usize>() { self.short_word_guard_len = n.clamp(2, 6); },
                 "excluded_processes" => {
                     self.excluded_processes = val
@@ -178,7 +178,7 @@ impl Config {
 
     pub fn render_ini(&self) -> String {
         format!(
-"# smart-t9 v0.4.4 configuration
+"# smart-t9 v0.4.5 configuration
 # Hotkey pause/resume: Ctrl+Alt+P
 
 enabled = {}
@@ -199,7 +199,7 @@ mouse_hook = {}
 check_updates = {}
 debug_log = {}
 
-# Noisy-channel posterior gain thresholds (nats, AFTER channel_prior + timing_bonus)
+# Noisy-channel posterior gain thresholds (nats, after channel_prior + timing_bonus)
 min_gain_collapse = {:.2}
 min_gain_collapse_timed = {:.2}
 min_gain_transpose = {:.2}
@@ -258,6 +258,11 @@ excluded_processes = {}
     pub fn is_excluded_exe(&self, exe_name_lower: &str) -> bool {
         self.excluded_processes.iter().any(|p| p == exe_name_lower)
     }
+}
+
+fn parse_finite_f32(s: &str, min: f32, max: f32) -> Option<f32> {
+    let n = s.parse::<f32>().ok()?;
+    n.is_finite().then(|| n.clamp(min, max))
 }
 
 fn parse_bool(s: &str) -> Option<bool> {

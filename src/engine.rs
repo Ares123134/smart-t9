@@ -1,15 +1,11 @@
-//! Zero-allocation Bayesian Noisy-Channel correction engine (v2).
+//! Zero-allocation Bayesian noisy-channel correction engine.
 //!
-//! Fixes every v1 flaw:
-//! - Applies `channel_prior` BEFORE checking acceptance thresholds (`posterior_gain >= threshold`).
-//! - Uses `morph_bloom` to protect rare valid Russian wordforms (`ротации`, `непереключаемость`, etc.).
-//! - Short-word guard (`len <= 4`) prevents mangling slang (`вайб`, `кста`, `спс`, `чот`, `акк`, `прод`)
-//!   while still collapsing chatter doubles (`щасс -> щас`) and fixing top-frequency typos (`teh -> the`).
-//! - Adds phonetic/vowel confusion (`PhoneticSub`) + bounded 2-vowel reduction (`Vowel2`) so
-//!   `превет -> привет`, `спасиба -> спасибо`, `харашо -> хорошо`, `пажалуйста -> пожалуйста`,
-//!   `понемаю -> понимаю`, `канечно -> конечно` fix cleanly instead of chopping off letters!
-//! - Heavy boundary penalties on `Delete`/`Insert` prevent `превет -> ревет` and `вайб -> вай`.
-//! - Uses fixed `[char; 40]` stack buffers everywhere (zero heap alloc in normal word analysis!).
+//! - Applies `channel_prior` before comparing against acceptance thresholds.
+//! - Uses `morph_bloom` to protect valid inflections and a short-word guard for slang.
+//! - Supports double/multi-letter collapse, transposition, delete, adjacent-key
+//!   substitution, phonetic/vowel confusion, insert, bounded 2-vowel reduction,
+//!   and optional layout swap.
+//! - Uses fixed `[char; 40]` stack buffers in the analysis hot path.
 
 use crate::adaptive::{KeyTimingTracker, UserProfile};
 use crate::config::Config;
@@ -239,20 +235,27 @@ pub fn analyze_word(
         if cand.is_empty() || cand.len() > MAX_WORD || cand == norm {
             return;
         }
-        let (cand_score, cand_uni_opt, _) = model.score_word(cand, script, cfg.unigram_weight);
+        let (cand_score, cand_uni_opt, cand_char_lp) = model.score_word(cand, script, cfg.unigram_weight);
         let cand_has_uni = cand_uni_opt.is_some();
         let cand_uni_lp = cand_uni_opt.unwrap_or(-99.0);
 
         match kind {
             EditKind::DoubleCollapse | EditKind::MultiCollapse => {
-                // Unknown target (`киллаура`, `фуллстек`): without real hardware chatter timing,
-                // never blindly collapse unseen double letters between two unknown strings.
-                if !cand_has_uni && timing_bonus < 0.8 {
+                // Unknown target (`киллаура`, `фуллстек`, `спрее -> спре`): require fast timing
+                // AND either an extreme bounce (< ~40 ms) or clearly broken char transitions (`ттрее`).
+                if !cand_has_uni
+                    && (timing_bonus < 0.8 || (timing_bonus < 3.0 && (cand_char_lp - typed_char_lp) < 5.0))
+                {
                     return;
                 }
                 // Protect legitimate corpus/dictionary doubles (`оттуда`, `класс`, `акк`, `оффлайн`, `address`):
                 // require genuine fast bounce timing AND an overwhelming posterior win.
                 if typed_known && (timing_bonus < 1.2 || (cand_score + timing_bonus + channel_prior - typed_score) < 5.5) {
+                    return;
+                }
+                // Protect plausible unseen forms (e.g. Russian `-ее` endings like `трее`) from
+                // collapsing into a rare corpus word (`тре`) on moderately fast human taps.
+                if cand_has_uni && cand_uni_lp < -12.0 && (cand_char_lp - typed_char_lp) < 1.5 && timing_bonus < 3.0 {
                     return;
                 }
             }
@@ -277,10 +280,8 @@ pub fn analyze_word(
                         return;
                     }
                 }
-                // Never replace a plausible unknown word with an obscure low-freq corpus word
-                // (prevents `ротации -> нотации`, `фикшу -> фишку`, `превет -> ревет`!).
-                // For longer words (len >= 7) the edit-1 neighborhood is extremely sparse, so
-                // valid lower-frequency words (e.g. `заебался` count 28) stay recoverable.
+                // Never replace a plausible unknown word with an obscure low-freq corpus word.
+                // Longer words (len >= 7) have sparse edit-1 neighborhoods, so rarer words stay recoverable.
                 let min_cand_lp = if let Some(ov) = min_lp_override {
                     ov
                 } else if len >= 7 {
@@ -305,7 +306,7 @@ pub fn analyze_word(
             EditKind::LayoutSwap => return,
         }
 
-        // CRITICAL v2 FIX: apply `channel_prior` BEFORE checking the threshold!
+        // Apply channel_prior before comparing against the acceptance threshold.
         let posterior_gain = (cand_score - typed_score) + timing_bonus + channel_prior;
         let base_threshold = match kind {
             EditKind::DoubleCollapse | EditKind::MultiCollapse => {
@@ -357,9 +358,7 @@ pub fn analyze_word(
 
     let mut tmp = [0 as char; MAX_WORD];
 
-    // ------------------------------------------------------------------
     // 1. Single double-letter collapse (always active for chatter & doubles)
-    // ------------------------------------------------------------------
     for i in 1..len {
         if norm[i] == norm[i - 1] {
             let gap = char_gaps_ms.get(i).copied().unwrap_or(999);
@@ -371,13 +370,11 @@ pub fn analyze_word(
         }
     }
 
-    // ------------------------------------------------------------------
-    // 2. Multi-collapse (`прриветт`, `приветтт` with suspicious hardware gaps)
-    // ------------------------------------------------------------------
+    // 2. Multi-collapse (multiple doubles or runs with suspicious hardware gaps)
     if suspect_len >= 2 {
         let mut out_len = 0usize;
         let mut bonus_sum = 0.0f32;
-        for i in 0..len {
+        for (i, &c) in norm.iter().enumerate() {
             let mut skip_i = false;
             for s in 0..suspect_len {
                 if suspect_idx[s] as usize == i {
@@ -387,12 +384,39 @@ pub fn analyze_word(
                 }
             }
             if !skip_i {
-                tmp[out_len] = norm[i];
+                tmp[out_len] = c;
                 out_len += 1;
             }
         }
-        let avg_bonus = (bonus_sum / suspect_len as f32).min(6.0);
-        consider(&mut best, &tmp[..out_len], EditKind::MultiCollapse, avg_bonus, -0.15, &suspect_idx[..suspect_len], None);
+        let (_, mc_uni_opt, mc_char_lp) = model.score_word(&tmp[..out_len], script, cfg.unigram_weight);
+        let mut keep_multi = true;
+        if let Some(mc_uni_lp) = mc_uni_opt {
+            if mc_uni_lp < -12.0 {
+                let mut inter = [0 as char; MAX_WORD];
+                for (s, &gap) in suspect_gap.iter().enumerate().take(suspect_len) {
+                    if gap < 45 {
+                        continue;
+                    }
+                    let mut il = 0usize;
+                    for (i, &c) in norm.iter().enumerate() {
+                        let drop_i = (0..suspect_len).any(|k| k != s && suspect_idx[k] as usize == i);
+                        if !drop_i {
+                            inter[il] = c;
+                            il += 1;
+                        }
+                    }
+                    let (_, _, inter_char_lp) = model.score_word(&inter[..il], script, cfg.unigram_weight);
+                    if (mc_char_lp - inter_char_lp) < 1.5 {
+                        keep_multi = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if keep_multi {
+            let avg_bonus = (bonus_sum / suspect_len as f32).min(6.0);
+            consider(&mut best, &tmp[..out_len], EditKind::MultiCollapse, avg_bonus, -0.15, &suspect_idx[..suspect_len], None);
+        }
     }
 
     {
@@ -435,11 +459,7 @@ pub fn analyze_word(
         }
     }
 
-    // ------------------------------------------------------------------
-    // 2b. Targeted 2-letter neighbor/transpose recovery (`ьы -> ты`, `ьо -> то`)
-    //     Only fires when typed word is impossible (`ь`/`ъ` start) or unknown/ultra-rare,
-    //     and candidate is a top-frequency word (`>= -7.0`, enforced in `consider`).
-    // ------------------------------------------------------------------
+    // 2b. 2-letter recovery for impossible `ь`/`ъ` starts or unknown/ultra-rare tokens.
     if cfg.autocorrect_typos && len == 2 && (invalid_ru_start || !typed_known || typed_uni_lp < -13.5) {
         let alphabet = model.alphabet_for(script);
         tmp[..2].copy_from_slice(norm);
@@ -465,10 +485,8 @@ pub fn analyze_word(
         }
     }
 
-    // ------------------------------------------------------------------
-    // 3..8. General typos (only if autocorrect on AND word is genuinely unknown)
-    // ------------------------------------------------------------------
-    if cfg.autocorrect_typos && !typed_known && len >= 3 && len <= 24 {
+    // 3..8. General typos (only if autocorrect is enabled and word is unknown)
+    if cfg.autocorrect_typos && !typed_known && (3..=24).contains(&len) {
         let alphabet = model.alphabet_for(script);
 
         // 3. Adjacent transposition (`пирвет` -> `привет`, `првиет` -> `привет`, `teh` -> `the`)
@@ -545,9 +563,8 @@ pub fn analyze_word(
             tmp[i] = orig_c;
         }
 
-        // 7. Single insertion (`првет` -> `привет`, `отуда` -> `оттуда`, `група` -> `группа`,
-        //    `пиорас`/`пдорас`/`пидрас`/`пидаас` -> `пидорас`/`пидарас`).
-        if len + 1 <= MAX_WORD {
+        // 7. Single insertion (missing letters and missing doubles)
+        if len < MAX_WORD {
             for i in 0..=len {
                 tmp[..i].copy_from_slice(&norm[..i]);
                 tmp[(i + 1)..(len + 1)].copy_from_slice(&norm[i..len]);
@@ -583,8 +600,8 @@ pub fn analyze_word(
             let mut v_pos = [0usize; 6];
             let mut v_alt = [0 as char; 6];
             let mut v_cnt = 0usize;
-            for i in 0..len {
-                if let Some(a) = vowel_alt(norm[i], script) {
+            for (i, &c) in norm.iter().enumerate() {
+                if let Some(a) = vowel_alt(c, script) {
                     if v_cnt < 6 {
                         v_pos[v_cnt] = i;
                         v_alt[v_cnt] = a;
@@ -682,7 +699,11 @@ fn is_expressive_mash(norm: &[char]) -> bool {
                 break;
             }
         }
-        if !seen && uniq_cnt < uniq.len() {
+        if !seen {
+            if uniq_cnt == uniq.len() {
+                // High-entropy word (>16 distinct chars) is not a keyboard mash burst.
+                return false;
+            }
             uniq[uniq_cnt] = c;
             uniq_cnt += 1;
         }

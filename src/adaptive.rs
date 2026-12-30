@@ -1,16 +1,10 @@
-//! Adaptive per-key hardware chatter detector (`ST9K` v1, persisted) and
-//! split privacy-preserving user profile (`ST9U` v2, zero plaintext stored).
+//! Adaptive per-key chatter detector (`ST9K` v2) and privacy-preserving user
+//! profile (`ST9U` v2, storing only 48-bit fingerprints, zero plaintext).
 //!
-//! Improvements over v1:
-//! - Uses kernel event timestamp `kb.time` (u32 ms, wraparound-safe) instead of
-//!   hook-thread wall clock (immune to scheduling stalls).
-//! - Exponential sliding-window decay every 256 taps + bounce-rate ratio (>= 1.5%)
-//!   so rare accidental fast taps over a month never poison a healthy switch.
-//! - True separation check in `recompute_key_threshold`.
-//! - Persists per-key learned chatter thresholds across reboots (`keys_state.bin`).
-//! - Splits `UserProfile` into dedicated `undo_slots` (16 KB, never evicted by normal words)
-//!   and `accept_slots` (64 KB, stores ONLY unknown-to-model words!).
-//! - Snapshot serialization lets disk `sync_all()` happen completely outside any hook mutex.
+//! Uses kernel event timestamps (`kb.time`, wraparound-safe) with sliding-window
+//! histogram decay, bounce-rate gating (>= 1.5%), and off-lock snapshot writes.
+//! `UserProfile` splits `undo_slots` (16 KB, isolated from normal accepts) and
+//! `accept_slots` (64 KB, unknown-to-model words only).
 
 use crate::hash::{fp48, hash_undo_word, hash_user_word, slot_index, MASK48};
 use std::fs::{self, File};
@@ -119,11 +113,12 @@ impl KeyTimingTracker {
     pub fn update_bounds(&self, initial_block_ms: u32, max_block_ms: u32) {
         let init = initial_block_ms.clamp(5, 80);
         let max_b = max_block_ms.clamp(init, 90);
+        let floor = 12u32.min(init);
         self.initial_block_ms.store(init, Ordering::Relaxed);
         self.max_block_ms.store(max_b, Ordering::Relaxed);
         for vk in 0..NUM_VKS {
             let cur = self.block_gap_ms[vk].load(Ordering::Relaxed);
-            self.block_gap_ms[vk].store(cur.clamp(10.min(init), max_b), Ordering::Relaxed);
+            self.block_gap_ms[vk].store(cur.clamp(floor, max_b), Ordering::Relaxed);
         }
     }
 
@@ -205,8 +200,8 @@ impl KeyTimingTracker {
             }
         }
 
-        // Update sliding-window histogram ONLY for blockable consecutive same-key re-presses!
-        // Prevents Space/Enter/Win and alternating bursts (`ахахаха`) from poisoning thresholds.
+        // Update histogram only for blockable consecutive same-key presses so
+        // non-blockable keys and alternating bursts cannot skew thresholds.
         if allow_block && is_consecutive && !is_alternating_burst && gap_ms < 500 {
             let wt = self.window_taps[i].fetch_add(1, Ordering::Relaxed) + 1;
             if wt >= DECAY_EVERY_TAPS {
@@ -323,26 +318,31 @@ impl KeyTimingTracker {
         if d > (1u32 << 31) { 0 } else { d.min(10_000) }
     }
 
-    fn decay_key(&self, i: usize) {
-        let s = self.short_bounces[i].load(Ordering::Relaxed);
-        let n = self.normal_taps[i].load(Ordering::Relaxed);
-        self.short_bounces[i].store(s >> 1, Ordering::Relaxed);
-        self.normal_taps[i].store(n >> 1, Ordering::Relaxed);
+    fn halve_key_stats(&self, i: usize) -> u32 {
+        let s = self.short_bounces[i].load(Ordering::Relaxed) >> 1;
+        let n = self.normal_taps[i].load(Ordering::Relaxed) >> 1;
+        self.short_bounces[i].store(s, Ordering::Relaxed);
+        self.normal_taps[i].store(n, Ordering::Relaxed);
         for b in 0..HIST_BINS {
             let v = self.bins[i][b].load(Ordering::Relaxed);
             self.bins[i][b].store(v >> 1, Ordering::Relaxed);
         }
+        s
+    }
+
+    fn decay_key(&self, i: usize) {
+        let s = self.halve_key_stats(i);
         // Slowly heal a key whose recent bounce rate dropped to ~0.
         let init = self.initial_block_ms.load(Ordering::Relaxed);
         let cur = self.block_gap_ms[i].load(Ordering::Relaxed);
-        if (s >> 1) == 0 && cur > init {
+        if s == 0 && cur > init {
             self.block_gap_ms[i].store((cur - 1).max(init), Ordering::Relaxed);
             self.dirty.store(true, Ordering::Relaxed);
         }
     }
 
     /// Gently lowers stale raised thresholds on rare keys (like `ё` or `ф`) during active
-    /// global typing when no recent bounces were seen — prevents permanently stuck thresholds.
+    /// global typing when no recent bounces were seen.
     pub fn periodic_heal_rare_keys(&self) {
         let init = self.initial_block_ms.load(Ordering::Relaxed);
         for i in 0..NUM_VKS {
@@ -354,14 +354,7 @@ impl KeyTimingTracker {
             if self.recent_bounce_seen[i].swap(false, Ordering::Relaxed) {
                 continue;
             }
-            let s = self.short_bounces[i].load(Ordering::Relaxed) >> 1;
-            let n = self.normal_taps[i].load(Ordering::Relaxed) >> 1;
-            self.short_bounces[i].store(s, Ordering::Relaxed);
-            self.normal_taps[i].store(n, Ordering::Relaxed);
-            for b in 0..HIST_BINS {
-                let v = self.bins[i][b].load(Ordering::Relaxed);
-                self.bins[i][b].store(v >> 1, Ordering::Relaxed);
-            }
+            let s = self.halve_key_stats(i);
             if s == 0 {
                 self.block_gap_ms[i].store((cur - 1).max(init), Ordering::Relaxed);
                 self.dirty.store(true, Ordering::Relaxed);
@@ -387,9 +380,8 @@ impl KeyTimingTracker {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// True bimodal sliding-window adaptation:
-    /// requires >= 4 short bounces AND >= 1.5% recent bounce rate over `(short + normal)`,
-    /// preventing 2 stray fast taps over a month from permanently raising a healthy key!
+    /// Requires >= 4 short bounces and >= 1.5% bounce rate over `(short + normal)`
+    /// so occasional fast taps do not raise the threshold of a healthy switch.
     fn recompute_key_threshold(&self, i: usize) {
         let shorts = self.short_bounces[i].load(Ordering::Relaxed);
         let normals = self.normal_taps[i].load(Ordering::Relaxed);
@@ -411,7 +403,7 @@ impl KeyTimingTracker {
             }
         }
         if let Some(b) = peak_bin {
-            // Confirm separation: bin immediately above bounce cluster shouldn't be denser than peak.
+            // Confirm separation: bin 2 steps (+10ms) above peak shouldn't be denser than peak.
             let next_density = if b + 2 < HIST_BINS {
                 self.bins[i][b + 2].load(Ordering::Relaxed)
             } else {
@@ -460,7 +452,7 @@ impl KeyTimingTracker {
         5.2 * t * t.sqrt()
     }
 
-    /// Snapshot learned per-key thresholds (`ST9K` v1) — lock-free, ~1.5 KB!
+    /// Lock-free snapshot of learned per-key thresholds (`ST9K` v2, 2056 bytes).
     pub fn snapshot_bytes(&self) -> Option<Vec<u8>> {
         if !self.dirty.swap(false, Ordering::Relaxed) {
             return None;
@@ -513,19 +505,23 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-// =========================================================================
-// Split Privacy-Preserving User Profile (`ST9U` v2)
-// =========================================================================
+// Split privacy-preserving user profile (`ST9U` v2)
 
 pub struct UserProfile {
-    /// Dedicated undo-protection table (16 KB) — normal words can NEVER evict undos!
+    /// Dedicated undo-protection table (16 KB), isolated from normal word accepts.
     undo_slots: Vec<u64>,
     undo_mask: usize,
-    /// Separate table ONLY for unknown-to-model words (64 KB).
+    /// Separate table for unknown-to-model words only (64 KB).
     accept_slots: Vec<u64>,
     accept_mask: usize,
     dirty: bool,
     pub total_undos: u64,
+}
+
+impl Default for UserProfile {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl UserProfile {
@@ -650,7 +646,7 @@ impl UserProfile {
         self.dirty = true;
     }
 
-    /// Fast ~5 µs memory snapshot so disk `sync_all()` never runs while holding the hook lock!
+    /// Fast memory snapshot so disk `sync_all()` runs outside the hook lock.
     pub fn snapshot_bytes(&mut self) -> Option<Vec<u8>> {
         if !self.dirty {
             return None;
@@ -674,8 +670,11 @@ impl UserProfile {
             return Self::new();
         };
         let expected_len = 16 + (UNDO_SLOTS + ACCEPT_SLOTS) * 8;
-        let mut raw = Vec::new();
-        if f.read_to_end(&mut raw).is_err() || raw.len() != expected_len {
+        if f.metadata().ok().map(|m| m.len()) != Some(expected_len as u64) {
+            return Self::new();
+        }
+        let mut raw = vec![0u8; expected_len];
+        if f.read_exact(&mut raw).is_err() {
             return Self::new();
         }
         if &raw[0..4] != USER_MAGIC || u32::from_le_bytes(raw[4..8].try_into().unwrap()) != USER_VERSION {

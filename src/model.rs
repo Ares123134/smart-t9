@@ -1,13 +1,10 @@
 //! Compact binary statistical language model (`ST9M` v2).
 //!
-//! ZERO hardcoded words — compiled directly from raw text, weighted frequency
-//! corpora, Zipf-ranked web lists, and clean morphological dictionaries.
-//!
-//! Three compact structures (ZERO plaintext words stored anywhere):
+//! Compiled directly from text/frequency corpora and morphological dictionaries
+//! (no hardcoded words, no plaintext stored):
 //! 1. `char_table`: order 1..=6 char n-grams (`u64` slot, Stupid Backoff, script-isolated boundaries).
 //! 2. `word_table`: 48-bit hashed word unigrams with script-tag verification (`u64` slot).
-//! 3. `morph_bloom`: compact Bloom filter (~2.0 MB, 8 hashes, ~0.4% FPR) of clean morphological
-//!    dictionary wordforms so rare valid inflections (like `ротации`) are never mangled.
+//! 3. `morph_bloom`: Bloom filter (~2.0 MB, 8 hashes, ~0.4% FPR) of clean dictionary wordforms.
 
 use crate::hash::{bloom_pair, fp48, hash_morph, hash_ngram, hash_word, slot_index, MASK48};
 use crate::layout::{detect_script, normalize_char, Script};
@@ -164,6 +161,7 @@ impl LanguageModel {
         let h = hash_word(word_norm);
         let fp = fp48(h);
         let mut idx = slot_index(h, self.word_mask);
+        let start = idx;
         loop {
             let slot = self.word_table[idx];
             let tag = unpack_tag(slot);
@@ -174,6 +172,9 @@ impl LanguageModel {
                 return Some(dequantize(unpack_q(slot), WORD_LOGP_MIN));
             }
             idx = (idx + 1) & self.word_mask;
+            if idx == start {
+                return None;
+            }
         }
     }
 
@@ -182,6 +183,7 @@ impl LanguageModel {
         let h = hash_ngram(slice, order);
         let fp = fp48(h);
         let mut idx = slot_index(h, self.char_mask);
+        let start = idx;
         let wanted_tag = order as u8;
         loop {
             let slot = self.char_table[idx];
@@ -193,6 +195,9 @@ impl LanguageModel {
                 return Some(dequantize(unpack_q(slot), CHAR_LOGP_MIN));
             }
             idx = (idx + 1) & self.char_mask;
+            if idx == start {
+                return None;
+            }
         }
     }
 
@@ -389,9 +394,7 @@ fn next_pow2_for(entries: usize, max_load: f64) -> usize {
     needed.next_power_of_two().max(16)
 }
 
-// =========================================================================
-// Trainer (consistent raw probability scale + optional web rank + morph Bloom)
-// =========================================================================
+// Trainer (calibrated raw probability scale, optional web rank list, morph Bloom)
 
 pub struct TrainOptions {
     pub min_ru_word_count: u64,
@@ -436,7 +439,7 @@ pub fn ingest_freq_file(path: &Path, target: &mut HashMap<Vec<char>, u64>, min_c
 }
 
 /// Ingest a Zipf-ranked word list (e.g. Leeds web/news top-50k).
-/// Synthesizes a calibrated count proportional to `scale / (rank + 10)` so web/modern
+/// Synthesizes a calibrated count proportional to `scale / (rank + 25)` so web/modern
 /// terms blend smoothly without overwhelming spoken corpus frequencies.
 pub fn ingest_rank_file(
     path: &Path,

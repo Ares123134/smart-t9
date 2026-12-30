@@ -1,25 +1,22 @@
-//! Windows low-level keyboard hook (v2):
-//! - Uses kernel event timestamp `kb.time` (immune to hook thread stalls).
-//! - Marks all synthetic `SendInput` events with `OUR_EXTRA_INFO` magic and dispatches
-//!   compact replacements synchronously inside the suppressed delimiter hook (eliminating
-//!   the v1 cross-thread race where the next physical letter overtook `Backspace`s).
-//! - Zero `fsync`/disk I/O under hook locks (saver thread writes snapshots off-hook!).
-//! - Disables `UndoRecord` on `Enter` (prevents Telegram/Discord double-send bug).
-//! - Auto-bypasses true fullscreen foreground apps/games (ignores `QUNS_BUSY` overlays & other monitors).
-//! - `WH_MOUSE_LL` is OFF by default (zero 8000 Hz gaming mouse stutter); uses lightweight
-//!   `GetAsyncKeyState(VK_LBUTTON/VK_RBUTTON)` transition bit instead.
-//! - Optional anonymous GitHub Releases update checker (zero user data sent, `check_updates = false` disables).
-//! - Persists `user_state.bin` (`ST9U` v2), `keys_state.bin` (`ST9K` v2), and tray toggles atomically off-hook.
+//! Windows low-level keyboard hook and tray daemon.
+//!
+//! - Uses kernel event timestamps (`kb.time`, immune to hook thread stalls).
+//! - Marks synthetic `SendInput` events with `OUR_EXTRA_INFO` and sends replacements
+//!   synchronously inside the suppressed delimiter hook so following keystrokes stay ordered.
+//! - Disk `sync_all()` runs only on the background saver thread off hook locks.
+//! - Skips `UndoRecord` on `Enter` so chat apps do not resend messages on Backspace.
+//! - Auto-bypasses true fullscreen foreground windows (`WH_MOUSE_LL` is off by default).
+//! - Optional anonymous GitHub Releases update check (`check_updates = false` disables).
+//! - Persists `user_state.bin` (`ST9U` v2), `keys_state.bin` (`ST9K` v2), and `config.ini` atomically.
 
 use crate::adaptive::{write_bytes_atomic, KeyTimingTracker, UserProfile};
 use crate::config::Config;
 use crate::engine::{analyze_word, EditKind};
-use crate::install;
+use crate::hash::mix64;
+use crate::install::{self, wide};
 use crate::layout::{classify_char, detect_script, is_en_layout_punct, normalize_char, Script};
 use crate::model::LanguageModel;
 use crate::updater::{self, UpdateInfo, CURRENT_VERSION};
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
@@ -27,7 +24,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, FreeLibrary, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
@@ -43,11 +40,11 @@ use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, SendInput, ToUnicodeEx, INPUT, INPUT_0,
-    INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LBUTTON, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
-    VK_UP,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, SendInput, ToUnicodeEx, TrackMouseEvent,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LBUTTON,
+    VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RCONTROL, VK_RETURN,
+    VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
     SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
@@ -57,20 +54,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, GetClassNameW, GetClipCursor, GetCursorInfo,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetTimer, SetWindowsHookExW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, GWL_EXSTYLE,
-    GWL_STYLE, HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDC_IBEAM, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LR_DEFAULTCOLOR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
-    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CURSORINFO, CURSOR_SHOWING,
+    DI_NORMAL, GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_IBEAM, IMAGE_ICON,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_UPDATE_POPUP: u32 = WM_APP + 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const POPUP_W: i32 = 408;
 const POPUP_H: i32 = 158;
 const POPUP_DISMISS_TIMER: usize = 1;
@@ -219,9 +217,9 @@ struct AppState {
     debug_log: AtomicBool,
     running: AtomicBool,
 
-    /// Cached fullscreen game state refreshed every ~2s on saver thread (0 syscall in hook!).
+    /// Cached fullscreen state refreshed every ~2s on the saver thread.
     is_fullscreen: AtomicBool,
-    last_tip_hash: AtomicU32,
+    last_tip_hash: AtomicU64,
 
     /// Lightweight GitHub Releases update state (never blocks keyboard hook).
     available_update: Mutex<Option<UpdateInfo>>,
@@ -253,10 +251,6 @@ pub fn current_working_set_mb() -> f64 {
         }
     }
     0.0
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// Checks whether the ACTIVE foreground window is genuinely a fullscreen app/game.
@@ -729,7 +723,7 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
             None
         };
 
-        // CRITICAL v2 FIX: NEVER record Undo on Enter (in chat apps the message is already sent!).
+        // Skip recording Undo on Enter because chat apps have already sent the message.
         if cfg_snapshot.undo_enabled && !matches!(delim, Delim::Return) {
             if let Ok(mut w) = app.word.lock() {
                 w.last_fix = Some(UndoRecord {
@@ -1031,7 +1025,7 @@ unsafe fn create_tray_icon(active: bool, has_update: bool) -> HICON {
     if active && !has_update {
         // Use the embedded custom PE icon when active (falls back to green dot in CLI mode).
         let hinst = GetModuleHandleW(null());
-        let loaded = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+        let loaded = LoadImageW(hinst, std::ptr::dangling::<u16>(), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
         if !loaded.is_null() {
             return loaded as HICON;
         }
@@ -1139,15 +1133,15 @@ unsafe fn apply_win11_rounded_corners(hwnd: HWND) {
         return;
     }
     let fn_name = b"DwmSetWindowAttribute\0";
-    let Some(proc_addr) = GetProcAddress(hmod, fn_name.as_ptr()) else {
-        return;
-    };
-    type DwmSetFn = unsafe extern "system" fn(HWND, u32, *const std::ffi::c_void, u32) -> i32;
-    let dwm_set: DwmSetFn = std::mem::transmute(proc_addr);
-    let corner_pref: u32 = 2; // DWMWCP_ROUND
-    let _ = dwm_set(hwnd, 33, &corner_pref as *const u32 as *const _, 4);
-    let border_col: u32 = COL_BORDER; // DWMWA_BORDER_COLOR
-    let _ = dwm_set(hwnd, 34, &border_col as *const u32 as *const _, 4);
+    if let Some(proc_addr) = GetProcAddress(hmod, fn_name.as_ptr()) {
+        type DwmSetFn = unsafe extern "system" fn(HWND, u32, *const std::ffi::c_void, u32) -> i32;
+        let dwm_set: DwmSetFn = std::mem::transmute(proc_addr);
+        let corner_pref: u32 = 2; // DWMWCP_ROUND
+        let _ = dwm_set(hwnd, 33, &corner_pref as *const u32 as *const _, 4);
+        let border_col: u32 = COL_BORDER; // DWMWA_BORDER_COLOR
+        let _ = dwm_set(hwnd, 34, &border_col as *const u32 as *const _, 4);
+    }
+    FreeLibrary(hmod);
 }
 
 #[inline]
@@ -1185,7 +1179,7 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 
                 // Small embedded keycap icon on top-left.
                 let hinst = GetModuleHandleW(null());
-                let icon = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 24, 24, LR_DEFAULTCOLOR) as HICON;
+                let icon = LoadImageW(hinst, std::ptr::dangling::<u16>(), IMAGE_ICON, 24, 24, LR_DEFAULTCOLOR) as HICON;
                 if !icon.is_null() {
                     DrawIconEx(hdc, 22, 18, icon, 24, 24, 0, null_mut(), DI_NORMAL);
                     DestroyIcon(icon);
@@ -1365,6 +1359,13 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         }
         WM_MOUSEMOVE => {
             if let Some(app) = APP.get() {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 let mode = app.popup_mode.lock().map(|m| m.clone()).unwrap_or(PopupMode::Hidden);
@@ -1380,6 +1381,14 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     0
                 };
                 if app.popup_hover.swap(next, Ordering::Relaxed) != next {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            if let Some(app) = APP.get() {
+                if app.popup_hover.swap(0, Ordering::Relaxed) != 0 {
                     InvalidateRect(hwnd, null(), 0);
                 }
             }
@@ -1496,7 +1505,7 @@ unsafe fn apply_popup_on_ui_thread(app: &AppState) {
 }
 
 fn trigger_update_check(app: &Arc<AppState>, manual: bool) {
-    if app.update_checking.swap(true, Ordering::SeqCst) {
+    if app.updating.load(Ordering::SeqCst) || app.update_checking.swap(true, Ordering::SeqCst) {
         return;
     }
     if manual {
@@ -1574,7 +1583,11 @@ fn start_update_install(app: &Arc<AppState>) {
         .spawn(move || {
             let last_pct = std::cell::Cell::new(999i32);
             let res = updater::download_and_launch_update_with_progress(&info, |phase, done, total| {
-                let pct = if total > 0 { ((done * 100) / total) as i32 } else { (done / (256 * 1024)) as i32 };
+                let pct = done
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .map(|p| p as i32)
+                    .unwrap_or_else(|| (done / (256 * 1024)) as i32);
                 if phase != "download" || pct != last_pct.get() {
                     last_pct.set(pct);
                     set_popup_mode(
@@ -1613,18 +1626,24 @@ fn update_tray_icon(app: &AppState, force: bool) {
         .lock()
         .ok()
         .and_then(|u| u.as_ref().map(|x| x.version.clone()));
-    let has_upd = avail_ver.is_some() as u32;
-    let sig = (active as u32)
-        ^ ((blocked as u32).wrapping_mul(31))
-        ^ ((fixed as u32).wrapping_mul(97))
-        ^ (has_upd.wrapping_mul(131));
+    let has_upd = avail_ver.is_some();
+    let mut sig = mix64((active as u64) | ((has_upd as u64) << 1));
+    sig = mix64(sig ^ blocked);
+    sig = mix64(sig ^ fixed.rotate_left(17));
+    if let Some(v) = &avail_ver {
+        for b in v.bytes() {
+            sig = mix64(sig ^ b as u64);
+        }
+    }
     if !force && app.last_tip_hash.swap(sig, Ordering::Relaxed) == sig {
         return;
     }
-    app.last_tip_hash.store(sig, Ordering::Relaxed);
+    if force {
+        app.last_tip_hash.store(sig, Ordering::Relaxed);
+    }
 
     unsafe {
-        let icon = create_tray_icon(active, has_upd != 0);
+        let icon = create_tray_icon(active, has_upd);
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -1834,6 +1853,10 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
             app.smart_game_chat.store(new_cfg.smart_game_chat, Ordering::Relaxed);
             app.check_updates.store(new_cfg.check_updates, Ordering::Relaxed);
             app.debug_log.store(new_cfg.debug_log, Ordering::Relaxed);
+            if !new_cfg.fullscreen_bypass {
+                app.is_fullscreen.store(false, Ordering::Relaxed);
+            }
+            // Note: mouse_hook changes take effect on next restart.
             app.timing.update_bounds(new_cfg.chatter_initial_ms, new_cfg.chatter_max_block_ms);
             if let Ok(mut c) = app.config.lock() {
                 *c = new_cfg;
@@ -1968,7 +1991,7 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         debug_log: AtomicBool::new(cfg.debug_log),
         running: AtomicBool::new(true),
         is_fullscreen: AtomicBool::new(false),
-        last_tip_hash: AtomicU32::new(0),
+        last_tip_hash: AtomicU64::new(u64::MAX),
         available_update: Mutex::new(None),
         last_notified_tag: Mutex::new(String::new()),
         update_checking: AtomicBool::new(false),
@@ -2075,6 +2098,7 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         );
         if hwnd.is_null() {
             let _ = app.saver_tx.send(SaverMsg::Stop);
+            let _ = saver_handle.join();
             CloseHandle(mutex);
             return Err("failed to create tray window".into());
         }
@@ -2088,7 +2112,7 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
             cbWndExtra: 0,
             hInstance: hinst,
             hIcon: null_mut(),
-            hCursor: LoadCursorW(null_mut(), 32512usize as *const u16),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
             lpszClassName: popup_cls.as_ptr(),
@@ -2139,9 +2163,14 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
             null_mut()
         };
         if kb.is_null() {
+            let p_hwnd = app.popup_hwnd.load(Ordering::Relaxed) as HWND;
+            if !p_hwnd.is_null() {
+                DestroyWindow(p_hwnd);
+            }
             Shell_NotifyIconW(NIM_DELETE, &nid);
             DestroyWindow(hwnd);
             let _ = app.saver_tx.send(SaverMsg::Stop);
+            let _ = saver_handle.join();
             CloseHandle(mutex);
             return Err("SetWindowsHookExW(WH_KEYBOARD_LL) failed".into());
         }

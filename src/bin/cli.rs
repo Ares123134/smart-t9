@@ -1,4 +1,4 @@
-//! `smart-t9-cli` v2: trainer, analyzer, brutal adversarial benchmark, and console daemon runner.
+//! CLI tool for training models, checking words, running tests/benchmarks, and console mode.
 
 use smart_t9::adaptive::{KeyTimingTracker, UserProfile};
 use smart_t9::config::Config;
@@ -31,7 +31,7 @@ fn main() {
 
 fn print_help() {
     println!(
-        "smart-t9-cli v2 commands:\n\
+        "smart-t9-cli commands:\n\
          \n  train --out <model.bin> [--freq <file>]... [--rank <file> <max_rank> <scale>]... [--text <file>]... [--morph <file>]... [--min-ru N] [--min-en N] [--min-ng N] [--bloom-mb N]\
          \n  check <word> [--gap-ms N] [--model <model.bin>]\
          \n  repl [--model <model.bin>]\
@@ -39,6 +39,20 @@ fn print_help() {
          \n  bench [--model <model.bin>]\
          \n  run [--model <model.bin>]"
     );
+}
+
+fn req_arg<'a>(args: &'a [String], idx: usize, flag: &str) -> &'a str {
+    args.get(idx).map(|s| s.as_str()).unwrap_or_else(|| {
+        eprintln!("Missing value for {flag}");
+        std::process::exit(2);
+    })
+}
+
+fn parse_arg<T: std::str::FromStr>(args: &[String], idx: usize, flag: &str) -> T {
+    req_arg(args, idx, flag).parse::<T>().unwrap_or_else(|_| {
+        eprintln!("Invalid value for {flag}");
+        std::process::exit(2);
+    })
 }
 
 fn cmd_train(args: &[String]) {
@@ -51,28 +65,32 @@ fn cmd_train(args: &[String]) {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--out" => { out = PathBuf::from(&args[i + 1]); i += 2; }
-            "--freq" => { freqs.push(PathBuf::from(&args[i + 1])); i += 2; }
+        let flag = args[i].as_str();
+        match flag {
+            "--out" => { out = PathBuf::from(req_arg(args, i + 1, flag)); i += 2; }
+            "--freq" => { freqs.push(PathBuf::from(req_arg(args, i + 1, flag))); i += 2; }
             "--rank" => {
-                let p = PathBuf::from(&args[i + 1]);
-                let max_r = args[i + 2].parse().unwrap();
-                let scale = args[i + 3].parse().unwrap();
+                let p = PathBuf::from(req_arg(args, i + 1, flag));
+                let max_r = parse_arg(args, i + 2, flag);
+                let scale = parse_arg(args, i + 3, flag);
                 ranks.push((p, max_r, scale));
                 i += 4;
             }
-            "--text" => { texts.push(PathBuf::from(&args[i + 1])); i += 2; }
-            "--morph" => { morphs.push(PathBuf::from(&args[i + 1])); i += 2; }
-            "--min-ru" => { opts.min_ru_word_count = args[i + 1].parse().unwrap(); i += 2; }
-            "--min-en" => { opts.min_en_word_count = args[i + 1].parse().unwrap(); i += 2; }
-            "--min-ng" => { opts.min_ngram_count = args[i + 1].parse().unwrap(); i += 2; }
-            "--min-docs" => { opts.min_ngram_docs = args[i + 1].parse().unwrap(); i += 2; }
+            "--text" => { texts.push(PathBuf::from(req_arg(args, i + 1, flag))); i += 2; }
+            "--morph" => { morphs.push(PathBuf::from(req_arg(args, i + 1, flag))); i += 2; }
+            "--min-ru" => { opts.min_ru_word_count = parse_arg(args, i + 1, flag); i += 2; }
+            "--min-en" => { opts.min_en_word_count = parse_arg(args, i + 1, flag); i += 2; }
+            "--min-ng" => { opts.min_ngram_count = parse_arg(args, i + 1, flag); i += 2; }
+            "--min-docs" => { opts.min_ngram_docs = parse_arg(args, i + 1, flag); i += 2; }
             "--bloom-mb" => {
-                let mb: usize = args[i + 1].parse().unwrap();
+                let mb: usize = parse_arg(args, i + 1, flag);
                 opts.bloom_bytes = mb * 1024 * 1024;
                 i += 2;
             }
-            other => panic!("unknown train arg: {other}"),
+            other => {
+                eprintln!("Unknown train arg: {other}");
+                std::process::exit(2);
+            }
         }
     }
 
@@ -160,7 +178,7 @@ fn cmd_check(args: &[String]) {
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--gap-ms" {
-            dup_gap = args[i + 1].parse().unwrap();
+            dup_gap = parse_arg(args, i + 1, "--gap-ms");
             i += 2;
         } else if args[i] == "--model" {
             i += 2;
@@ -329,7 +347,7 @@ fn cmd_test(args: &[String]) {
         ("заебвлся", 160, "заебался", "slang_zaebalsya_adj"),
         ("заеблся", 160, "заебался", "slang_zaebalsya_miss_a"),
         ("опробывать", 160, "опробовать", "ru_oprobovat"),
-        // 3d. v0.4.0: 2-letter `ь`/`ъ` start + 6-letter dead-word mid insert + edge FP fixes
+        // 3d. 2-letter soft/hard-sign starts, 6-char dead-word inserts, and edge guards
         ("ьы", 160, "ты", "ru_2letter_soft_ty"),
         ("ьо", 160, "то", "ru_2letter_soft_to"),
         ("хз", 160, "хз", "ru_2letter_hz_keep"),
@@ -347,6 +365,15 @@ fn cmd_test(args: &[String]) {
         ("абалдеть", 160, "абалдеть", "edge_fp_abaldet_keep"),
         ("нормас", 160, "нормас", "edge_fp_normas_keep"),
         ("челик", 160, "челик", "edge_fp_chelik_keep"),
+        // Rare-candidate double-collapse guards (`-ее` case endings vs rare stems)
+        ("трее", 80, "трее", "rare_collapse_tree_80_keep"),
+        ("трее", 60, "трее", "rare_collapse_tree_60_keep"),
+        ("трее", 30, "тре", "rare_collapse_tree_30_bounce"),
+        ("ттрее", 60, "трее", "multi_collapse_ttree_keep_ee"),
+        ("дисплее", 65, "дисплее", "rare_collapse_displee_keep"),
+        ("музее", 65, "музее", "rare_collapse_muzee_keep"),
+        ("спрее", 65, "спрее", "rare_collapse_spree_keep"),
+        ("идее", 65, "идее", "rare_collapse_idee_keep"),
         // 4. Transpositions, missing/extra, adjacent-key, missing doubles
         ("пирвет", 160, "привет", "ru_transpose"),
         ("првиет", 160, "привет", "ru_transpose"),
@@ -365,7 +392,7 @@ fn cmd_test(args: &[String]) {
         ("атестат", 160, "аттестат", "ru_missing_double"),
         ("teh", 160, "the", "en_short_common_transpose"),
         ("becuase", 160, "because", "en_transpose"),
-        // 5. Phonetic / vowel typos (NEW in v2!)
+        // 5. Phonetic / vowel typos
         ("превет", 160, "привет", "ru_phonetic_e_i"),
         ("спасиба", 160, "спасибо", "ru_phonetic_a_o"),
         ("пажалуйста", 160, "пожалуйста", "ru_phonetic_a_o"),
@@ -376,7 +403,7 @@ fn cmd_test(args: &[String]) {
         ("харашо", 160, "хорошо", "ru_vowel2"),
         ("малако", 160, "молоко", "ru_vowel2"),
         ("карова", 160, "корова", "ru_vowel2"),
-        // 6. Modern slang, profanity, dev terms (ALL Pass-1 false positives MUST PASS!)
+        // 6. Modern slang, profanity, dev terms
         ("вайб", 160, "вайб", "v1_fp_vaib"),
         ("спс", 160, "спс", "v1_fp_sps"),
         ("кста", 160, "кста", "v1_fp_ksta"),
@@ -453,9 +480,7 @@ fn cmd_test(args: &[String]) {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Stateful & Hardware Timing Verification Tests
-    // ------------------------------------------------------------------
+    // Stateful and hardware timing checks
 
     // A. Split UserProfile isolation: pushing 20,000 normal words must NEVER evict undo_protect!
     let mut up = UserProfile::new();
@@ -601,6 +626,21 @@ fn cmd_test(args: &[String]) {
         r#"{{"tag_name":"v9.9.9","body":"","assets":[{{"name":"smart-t9.exe","digest":"sha256:{sample_digest}","browser_download_url":"https://evil.example/smart-t9.exe"}}]}}"#
     );
     assert!(smart_t9::updater::parse_release_json(&json_bad_host, "0.4.1").is_err(), "updater MUST reject non-GitHub hosts");
+
+    // Ensure digest is bound strictly to the smart-t9.exe asset object (not sibling asset or body).
+    let json_wrong_asset_digest = format!(
+        r#"{{"tag_name":"v9.9.9","body":"digest: \"{sample_digest}\" \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0430","assets":[{{"name":"smart-t9.exe","digest":null,"browser_download_url":"https:\/\/github.com\/AresW-dev\/smart-t9\/releases\/download\/v9.9.9\/smart-t9.exe"}},{{"name":"other.bin","digest":"sha256:{sample_digest}","browser_download_url":"https://github.com/AresW-dev/smart-t9/releases/download/v9.9.9/other.bin"}}]}}"#
+    );
+    assert!(
+        smart_t9::updater::parse_release_json(&json_wrong_asset_digest, "0.4.1").is_err(),
+        "updater MUST NOT borrow digest from another asset or body"
+    );
+    assert!(smart_t9::updater::resolve_redirect_url("github.com", "https://release-assets.githubusercontent.com/file", false).is_ok());
+    assert!(smart_t9::updater::resolve_redirect_url("github.com", "http://release-assets.githubusercontent.com/file", false).is_err());
+    assert!(smart_t9::updater::resolve_redirect_url("github.com", "https://evil.example/file", false).is_err());
+    let mut cfg_nan = Config::default();
+    cfg_nan.apply_ini("min_gain_collapse = NaN\nunigram_weight = inf\n");
+    assert!(cfg_nan.min_gain_collapse.is_finite() && cfg_nan.unigram_weight.is_finite());
 
     // Rare-key periodic heal check (using kt_reloaded where key 'T' has raised threshold > 26ms).
     let pre_heal = kt_reloaded.key_snapshot_sorted().into_iter().find(|k| k.vk == b'T').unwrap().block_ms;

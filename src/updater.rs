@@ -1,31 +1,51 @@
 //! Lightweight zero-dependency GitHub Releases updater using built-in WinHTTP.
 //!
 //! Privacy guarantee:
-//! - Sends ZERO user data, HWID, stats, or text — only a standard anonymous
+//! - Sends no user data, HWID, stats, or text — only an anonymous
 //!   `GET /repos/AresW-dev/smart-t9/releases/latest` request (toggleable via `check_updates = false`).
-//! - Verifies downloaded `.exe` size, PE `MZ` header, and SHA-256 checksum from release notes.
+//! - Validates HTTPS and allowed hosts across every redirect hop, then verifies
+//!   size, PE `MZ` header, and SHA-256 from the `smart-t9.exe` asset digest (or release notes fallback).
 
+use crate::install::{wide, CREATE_NO_WINDOW, DETACHED_PROCESS};
 use std::env;
-use std::ffi::{c_void, OsStr};
+use std::ffi::c_void;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const API_HOST: &str = "api.github.com";
 const API_PATH: &str = "/repos/AresW-dev/smart-t9/releases/latest";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
+const MAX_REDIRECTS: usize = 5;
+
+struct WinHttpHandle(*mut c_void);
+
+impl WinHttpHandle {
+    fn new(raw: *mut c_void) -> Option<Self> {
+        (!raw.is_null()).then_some(Self(raw))
+    }
+}
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -33,10 +53,6 @@ pub struct UpdateInfo {
     pub tag: String,
     pub download_url: String,
     pub expected_sha256: String,
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
 pub fn parse_semver(s: &str) -> Option<(u32, u32, u32)> {
@@ -80,11 +96,45 @@ fn env_proxy_server() -> Option<String> {
     None
 }
 
+pub fn resolve_redirect_url(current_host: &str, location: &str, allow_api_host: bool) -> Result<(String, String), String> {
+    let loc = location.trim();
+    let (host, path) = if loc.starts_with("https://") {
+        let (h, p) = split_https_url(loc).ok_or_else(|| "invalid HTTPS redirect URL".to_string())?;
+        (h.to_string(), p.to_string())
+    } else if loc.starts_with('/') && !loc.starts_with("//") {
+        (current_host.to_string(), loc.to_string())
+    } else {
+        return Err("disallowed non-HTTPS redirect".into());
+    };
+    let host_ok = is_allowed_download_host(&host) || (allow_api_host && host.eq_ignore_ascii_case(API_HOST));
+    if !host_ok {
+        return Err("disallowed redirect host".into());
+    }
+    Ok((host, path))
+}
+
+unsafe fn query_header_string(req: *mut c_void, query: u32) -> Option<String> {
+    let mut bytes_len: u32 = 0;
+    WinHttpQueryHeaders(req, query, null(), null_mut(), &mut bytes_len, null_mut());
+    if bytes_len == 0 || bytes_len > 16 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2)];
+    let mut actual_len = (buf.len() * 2) as u32;
+    if WinHttpQueryHeaders(req, query, null(), buf.as_mut_ptr() as *mut c_void, &mut actual_len, null_mut()) == 0 {
+        return None;
+    }
+    let u16_len = (actual_len as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..u16_len]);
+    Some(s.trim_end_matches('\0').to_string())
+}
+
 fn http_get_once_progress(
-    host: &str,
-    path: &str,
+    initial_host: &str,
+    initial_path: &str,
     accept: &str,
     max_bytes: usize,
+    allow_api_host: bool,
     proxy: Option<&str>,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
@@ -96,128 +146,124 @@ fn http_get_once_progress(
     let proxy_ptr = proxy_w.as_ref().map(|w| w.as_ptr()).unwrap_or(null());
 
     unsafe {
-        let session = WinHttpOpen(ua.as_ptr(), access_type, proxy_ptr, null(), 0);
-        if session.is_null() {
-            return Err("WinHttpOpen failed".into());
-        }
-        WinHttpSetTimeouts(session, 8_000, 8_000, 15_000, 45_000);
+        let session = WinHttpHandle::new(WinHttpOpen(ua.as_ptr(), access_type, proxy_ptr, null(), 0))
+            .ok_or_else(|| "WinHttpOpen failed".to_string())?;
+        WinHttpSetTimeouts(session.0, 8_000, 8_000, 15_000, 45_000);
 
-        let host_w = wide(host);
-        let connect = WinHttpConnect(session, host_w.as_ptr(), 443, 0);
-        if connect.is_null() {
-            WinHttpCloseHandle(session);
-            return Err("WinHttpConnect failed".into());
-        }
-
+        let mut cur_host = initial_host.to_string();
+        let mut cur_path = initial_path.to_string();
         let verb = wide("GET");
-        let path_w = wide(path);
-        let req = WinHttpOpenRequest(
-            connect,
-            verb.as_ptr(),
-            path_w.as_ptr(),
-            null(),
-            null(),
-            null(),
-            WINHTTP_FLAG_SECURE,
-        );
-        if req.is_null() {
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
-            return Err("WinHttpOpenRequest failed".into());
-        }
-
         let headers = wide(&format!("Accept: {accept}\r\n"));
-        let sent = WinHttpSendRequest(req, headers.as_ptr(), u32::MAX, null(), 0, 0, 0);
-        if sent == 0 || WinHttpReceiveResponse(req, null_mut()) == 0 {
-            WinHttpCloseHandle(req);
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
-            return Err("HTTP request failed".into());
+        let disable_redirects = WINHTTP_DISABLE_REDIRECTS;
+
+        for _hop in 0..=MAX_REDIRECTS {
+            let host_w = wide(&cur_host);
+            let connect = WinHttpHandle::new(WinHttpConnect(session.0, host_w.as_ptr(), 443, 0))
+                .ok_or_else(|| "WinHttpConnect failed".to_string())?;
+
+            let path_w = wide(&cur_path);
+            let req = WinHttpHandle::new(WinHttpOpenRequest(
+                connect.0,
+                verb.as_ptr(),
+                path_w.as_ptr(),
+                null(),
+                null(),
+                null(),
+                WINHTTP_FLAG_SECURE,
+            ))
+            .ok_or_else(|| "WinHttpOpenRequest failed".to_string())?;
+
+            // Handle redirects manually so HTTPS and the host allowlist are enforced on every hop.
+            WinHttpSetOption(
+                req.0,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                &disable_redirects as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            let sent = WinHttpSendRequest(req.0, headers.as_ptr(), u32::MAX, null(), 0, 0, 0);
+            if sent == 0 || WinHttpReceiveResponse(req.0, null_mut()) == 0 {
+                return Err("HTTP request failed".into());
+            }
+
+            let mut status: u32 = 0;
+            let mut status_len = std::mem::size_of::<u32>() as u32;
+            if WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                &mut status as *mut u32 as *mut c_void,
+                &mut status_len,
+                null_mut(),
+            ) == 0
+            {
+                return Err("failed to read HTTP status".into());
+            }
+
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let loc = query_header_string(req.0, WINHTTP_QUERY_LOCATION)
+                    .ok_or_else(|| format!("HTTP {status} without Location header"))?;
+                let (next_host, next_path) = resolve_redirect_url(&cur_host, &loc, allow_api_host)?;
+                cur_host = next_host;
+                cur_path = next_path;
+                continue;
+            }
+
+            if status != 200 {
+                return Err(format!("HTTP {status}"));
+            }
+
+            let total = query_header_string(req.0, WINHTTP_QUERY_CONTENT_LENGTH)
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            on_progress(0, total);
+
+            let mut out = Vec::new();
+            loop {
+                let mut avail: u32 = 0;
+                if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 {
+                    return Err("WinHttpQueryDataAvailable failed".into());
+                }
+                if avail == 0 {
+                    break;
+                }
+                let take = (avail as usize).min(64 * 1024);
+                if take > max_bytes.saturating_sub(out.len()) {
+                    return Err("response too large".into());
+                }
+                let start = out.len();
+                out.resize(start + take, 0);
+                let mut read: u32 = 0;
+                if WinHttpReadData(req.0, out[start..].as_mut_ptr() as *mut c_void, take as u32, &mut read) == 0 {
+                    return Err("WinHttpReadData failed".into());
+                }
+                out.truncate(start + read as usize);
+                on_progress(out.len() as u64, total);
+                if read == 0 {
+                    break;
+                }
+            }
+            return Ok(out);
         }
 
-        let mut status: u32 = 0;
-        let mut status_len = std::mem::size_of::<u32>() as u32;
-        WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            &mut status as *mut u32 as *mut c_void,
-            &mut status_len,
-            null_mut(),
-        );
-        if status != 200 {
-            WinHttpCloseHandle(req);
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
-            return Err(format!("HTTP {status}"));
-        }
-
-        let mut content_len: u32 = 0;
-        let mut cl_size = std::mem::size_of::<u32>() as u32;
-        let has_cl = WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            &mut content_len as *mut u32 as *mut c_void,
-            &mut cl_size,
-            null_mut(),
-        ) != 0;
-        let total = if has_cl { content_len as u64 } else { 0 };
-        on_progress(0, total);
-
-        let mut out = Vec::new();
-        loop {
-            let mut avail: u32 = 0;
-            if WinHttpQueryDataAvailable(req, &mut avail) == 0 || avail == 0 {
-                break;
-            }
-            let take = (avail as usize).min(64 * 1024);
-            if out.len() + take > max_bytes {
-                WinHttpCloseHandle(req);
-                WinHttpCloseHandle(connect);
-                WinHttpCloseHandle(session);
-                return Err("response too large".into());
-            }
-            let start = out.len();
-            out.resize(start + take, 0);
-            let mut read: u32 = 0;
-            if WinHttpReadData(req, out[start..].as_mut_ptr() as *mut c_void, take as u32, &mut read) == 0 {
-                out.truncate(start);
-                WinHttpCloseHandle(req);
-                WinHttpCloseHandle(connect);
-                WinHttpCloseHandle(session);
-                return Err("WinHttpReadData failed".into());
-            }
-            out.truncate(start + read as usize);
-            on_progress(out.len() as u64, total);
-            if read == 0 {
-                break;
-            }
-        }
-
-        WinHttpCloseHandle(req);
-        WinHttpCloseHandle(connect);
-        WinHttpCloseHandle(session);
-        Ok(out)
+        Err("too many redirects".into())
     }
 }
 
-fn http_get_once(
+fn http_get_https_progress(
     host: &str,
     path: &str,
     accept: &str,
     max_bytes: usize,
-    proxy: Option<&str>,
+    allow_api_host: bool,
+    on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
-    http_get_once_progress(host, path, accept, max_bytes, proxy, &mut |_, _| {})
-}
-
-fn http_get_https(host: &str, path: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    match http_get_once(host, path, accept, max_bytes, None) {
+    match http_get_once_progress(host, path, accept, max_bytes, allow_api_host, None, on_progress) {
         Ok(bytes) => Ok(bytes),
         Err(first_err) => {
             if let Some(proxy) = env_proxy_server() {
-                http_get_once(host, path, accept, max_bytes, Some(&proxy)).map_err(|_| first_err)
+                http_get_once_progress(host, path, accept, max_bytes, allow_api_host, Some(&proxy), on_progress)
+                    .map_err(|_| first_err)
             } else {
                 Err(first_err)
             }
@@ -225,39 +271,222 @@ fn http_get_https(host: &str, path: &str, accept: &str, max_bytes: usize) -> Res
     }
 }
 
-/// Extract a JSON string field value (handles basic escapes like `\/`, `\n`, `\"`).
-fn json_find_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let mut pos = 0usize;
-    while let Some(rel) = json[pos..].find(&needle) {
-        let idx = pos + rel + needle.len();
-        let rest = json[idx..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            let v = after_colon.trim_start();
-            if let Some(after_q) = v.strip_prefix('"') {
-                let mut out = String::new();
-                let mut chars = after_q.chars();
-                while let Some(ch) = chars.next() {
-                    match ch {
-                        '"' => return Some(out),
-                        '\\' => match chars.next() {
-                            Some('"') => out.push('"'),
-                            Some('\\') => out.push('\\'),
-                            Some('/') => out.push('/'),
-                            Some('n') => out.push('\n'),
-                            Some('r') => out.push('\r'),
-                            Some('t') => out.push('\t'),
-                            Some(other) => out.push(other),
-                            None => break,
-                        },
-                        other => out.push(other),
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { bytes: src.as_bytes(), pos: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn eat(&mut self, expected: u8) -> bool {
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_hex4(&self, at: usize) -> Option<u16> {
+        let s = std::str::from_utf8(self.bytes.get(at..at + 4)?).ok()?;
+        u16::from_str_radix(s, 16).ok()
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        let mut run_start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' {
+                let chunk = std::str::from_utf8(&self.bytes[run_start..self.pos]).ok()?;
+                out.push_str(chunk);
+                self.pos += 1;
+                return Some(out);
+            }
+            if b == b'\\' {
+                let chunk = std::str::from_utf8(&self.bytes[run_start..self.pos]).ok()?;
+                out.push_str(chunk);
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4(self.pos)?;
+                        self.pos += 4;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                let low = self.parse_hex4(self.pos + 2)?;
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    self.pos += 6;
+                                    let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
+                            } else {
+                                out.push('\u{FFFD}');
+                            }
+                        } else {
+                            out.push(char::from_u32(code as u32).unwrap_or('\u{FFFD}'));
+                        }
+                    }
+                    _ => return None,
+                }
+                run_start = self.pos;
+            } else {
+                self.pos += 1;
+            }
+        }
+        None
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > 64 {
+            return None;
+        }
+        self.skip_ws();
+        match *self.bytes.get(self.pos)? {
+            b'"' => {
+                self.parse_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.eat(b'}') {
+                    return Some(());
+                }
+                loop {
+                    self.parse_string()?;
+                    if !self.eat(b':') {
+                        return None;
+                    }
+                    self.skip_value(depth + 1)?;
+                    if self.eat(b'}') {
+                        return Some(());
+                    }
+                    if !self.eat(b',') {
+                        return None;
                     }
                 }
             }
+            b'[' => {
+                self.pos += 1;
+                if self.eat(b']') {
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    if self.eat(b']') {
+                        return Some(());
+                    }
+                    if !self.eat(b',') {
+                        return None;
+                    }
+                }
+            }
+            b't' => self.consume_lit(b"true"),
+            b'f' => self.consume_lit(b"false"),
+            b'n' => self.consume_lit(b"null"),
+            b'-' | b'0'..=b'9' => {
+                while let Some(&b) = self.bytes.get(self.pos) {
+                    if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E') {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Some(())
+            }
+            _ => None,
         }
-        pos = idx;
     }
-    None
+
+    fn consume_lit(&mut self, lit: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_asset_object(&mut self) -> Option<(Option<String>, Option<String>)> {
+        if !self.eat(b'{') {
+            return None;
+        }
+        if self.eat(b'}') {
+            return Some((None, None));
+        }
+        let mut url = None;
+        let mut digest = None;
+        loop {
+            let key = self.parse_string()?;
+            if !self.eat(b':') {
+                return None;
+            }
+            match key.as_str() {
+                "browser_download_url" => {
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) == Some(&b'"') {
+                        url = self.parse_string();
+                    } else {
+                        self.skip_value(1)?;
+                    }
+                }
+                "digest" => {
+                    self.skip_ws();
+                    if self.bytes.get(self.pos) == Some(&b'"') {
+                        digest = self.parse_string();
+                    } else {
+                        self.skip_value(1)?;
+                    }
+                }
+                _ => self.skip_value(1)?,
+            }
+            if self.eat(b'}') {
+                return Some((url, digest));
+            }
+            if !self.eat(b',') {
+                return None;
+            }
+        }
+    }
+}
+
+fn normalize_sha256_digest(raw: &str) -> Option<String> {
+    let hex = raw.strip_prefix("sha256:").or_else(|| raw.strip_prefix("SHA256:")).unwrap_or(raw).trim();
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 pub fn is_allowed_download_host(host: &str) -> bool {
@@ -265,80 +494,110 @@ pub fn is_allowed_download_host(host: &str) -> bool {
     h == "github.com" || h.ends_with(".githubusercontent.com")
 }
 
-/// Extract `(download_url, optional sha256 digest)` specifically from the `smart-t9.exe` JSON asset object.
-pub fn parse_exe_asset(json: &str) -> Option<(String, Option<String>)> {
-    let bytes = json.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            let start = i;
-            let mut depth = 0usize;
-            let mut in_str = false;
-            let mut esc = false;
-            let mut end = None;
-            let mut j = i;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if in_str {
-                    if esc {
-                        esc = false;
-                    } else if b == b'\\' {
-                        esc = true;
-                    } else if b == b'"' {
-                        in_str = false;
-                    }
-                } else if b == b'"' {
-                    in_str = true;
-                } else if b == b'{' {
-                    depth += 1;
-                } else if b == b'}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(j + 1);
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            if let Some(e) = end {
-                let obj = &json[start..e];
-                if let Some(url) = json_find_string(obj, "browser_download_url") {
-                    if url.starts_with("https://") && url.to_ascii_lowercase().ends_with("/smart-t9.exe") {
-                        let valid_host = split_https_url(&url)
-                            .map(|(h, _)| is_allowed_download_host(h))
-                            .unwrap_or(false);
-                        if valid_host {
-                            let digest = json_find_string(obj, "digest").and_then(|d| {
-                                let hex = d.strip_prefix("sha256:").or_else(|| d.strip_prefix("SHA256:")).unwrap_or(&d);
-                                let clean = hex.trim();
-                                if clean.len() == 64 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
-                                    Some(clean.to_ascii_lowercase())
-                                } else {
-                                    None
-                                }
-                            });
-                            return Some((url, digest));
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    None
+struct ParsedRelease {
+    tag_name: Option<String>,
+    body: String,
+    exe_asset: Option<(String, Option<String>)>,
 }
 
-/// Build verified `UpdateInfo` from a GitHub Releases API JSON payload (fail-closed without SHA-256!).
+fn parse_release_fields(json: &str) -> Option<ParsedRelease> {
+    let mut p = JsonParser::new(json);
+    if !p.eat(b'{') {
+        return None;
+    }
+    let mut out = ParsedRelease {
+        tag_name: None,
+        body: String::new(),
+        exe_asset: None,
+    };
+    if p.eat(b'}') {
+        return Some(out);
+    }
+    loop {
+        let key = p.parse_string()?;
+        if !p.eat(b':') {
+            return None;
+        }
+        match key.as_str() {
+            "tag_name" => {
+                p.skip_ws();
+                if p.bytes.get(p.pos) == Some(&b'"') {
+                    out.tag_name = p.parse_string();
+                } else {
+                    p.skip_value(1)?;
+                }
+            }
+            "body" => {
+                p.skip_ws();
+                if p.bytes.get(p.pos) == Some(&b'"') {
+                    out.body = p.parse_string().unwrap_or_default();
+                } else {
+                    p.skip_value(1)?;
+                }
+            }
+            "assets" => {
+                p.skip_ws();
+                if p.eat(b'[') {
+                    if !p.eat(b']') {
+                        loop {
+                            p.skip_ws();
+                            if p.bytes.get(p.pos) == Some(&b'{') {
+                                let (url_opt, digest_opt) = p.parse_asset_object()?;
+                                if out.exe_asset.is_none() {
+                                    if let Some(url) = url_opt {
+                                        let valid_url = url.starts_with("https://")
+                                            && url.to_ascii_lowercase().ends_with("/smart-t9.exe")
+                                            && split_https_url(&url)
+                                                .map(|(h, _)| is_allowed_download_host(h))
+                                                .unwrap_or(false);
+                                        if valid_url {
+                                            let digest = digest_opt.as_deref().and_then(normalize_sha256_digest);
+                                            out.exe_asset = Some((url, digest));
+                                        }
+                                    }
+                                }
+                            } else {
+                                p.skip_value(1)?;
+                            }
+                            if p.eat(b']') {
+                                break;
+                            }
+                            if !p.eat(b',') {
+                                return None;
+                            }
+                        }
+                    }
+                } else {
+                    p.skip_value(1)?;
+                }
+            }
+            _ => p.skip_value(1)?,
+        }
+        if p.eat(b'}') {
+            return Some(out);
+        }
+        if !p.eat(b',') {
+            return None;
+        }
+    }
+}
+
+/// Extract `(download_url, optional sha256 digest)` from the `smart-t9.exe` element in `assets`.
+pub fn parse_exe_asset(json: &str) -> Option<(String, Option<String>)> {
+    parse_release_fields(json)?.exe_asset
+}
+
+/// Build verified `UpdateInfo` from a GitHub Releases API payload (fail-closed without SHA-256).
 pub fn parse_release_json(json: &str, current_version: &str) -> Result<Option<UpdateInfo>, String> {
-    let tag = json_find_string(json, "tag_name").ok_or_else(|| "missing tag_name".to_string())?;
+    let rel = parse_release_fields(json).ok_or_else(|| "invalid release JSON".to_string())?;
+    let tag = rel.tag_name.ok_or_else(|| "missing tag_name".to_string())?;
     if !is_newer_version(&tag, current_version) {
         return Ok(None);
     }
     let (download_url, asset_digest) =
-        parse_exe_asset(json).ok_or_else(|| "missing verified smart-t9.exe asset".to_string())?;
-    let body = json_find_string(json, "body").unwrap_or_default();
+        rel.exe_asset.ok_or_else(|| "missing verified smart-t9.exe asset".to_string())?;
     let expected_sha256 = asset_digest
-        .or_else(|| extract_sha256_for_exe(&body))
+        .or_else(|| extract_sha256_for_exe(&rel.body))
         .ok_or_else(|| "missing SHA-256 checksum for smart-t9.exe".to_string())?;
     let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
     Ok(Some(UpdateInfo {
@@ -365,28 +624,9 @@ fn extract_sha256_for_exe(body: &str) -> Option<String> {
 }
 
 pub fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
-    let raw = http_get_https(API_HOST, API_PATH, "application/vnd.github+json", 256 * 1024)?;
+    let raw = http_get_https_progress(API_HOST, API_PATH, "application/vnd.github+json", 256 * 1024, true, &mut |_, _| {})?;
     let json = String::from_utf8(raw).map_err(|_| "invalid UTF-8 from GitHub API".to_string())?;
     parse_release_json(&json, CURRENT_VERSION)
-}
-
-fn http_get_https_progress(
-    host: &str,
-    path: &str,
-    accept: &str,
-    max_bytes: usize,
-    on_progress: &mut dyn FnMut(u64, u64),
-) -> Result<Vec<u8>, String> {
-    match http_get_once_progress(host, path, accept, max_bytes, None, on_progress) {
-        Ok(bytes) => Ok(bytes),
-        Err(first_err) => {
-            if let Some(proxy) = env_proxy_server() {
-                http_get_once_progress(host, path, accept, max_bytes, Some(&proxy), on_progress).map_err(|_| first_err)
-            } else {
-                Err(first_err)
-            }
-        }
-    }
 }
 
 pub fn download_and_launch_update(info: &UpdateInfo) -> Result<PathBuf, String> {
@@ -405,14 +645,18 @@ where
     if info.expected_sha256.len() != 64 || !info.expected_sha256.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("invalid expected SHA-256 checksum".into());
     }
-    let bytes = http_get_https_progress(host, path, "application/octet-stream", 32 * 1024 * 1024, &mut |done, total| {
-        on_progress("download", done, total);
-    })?;
+    let bytes = http_get_https_progress(
+        host,
+        path,
+        "application/octet-stream",
+        32 * 1024 * 1024,
+        false,
+        &mut |done, total| on_progress("download", done, total),
+    )?;
     if bytes.len() < 512 * 1024 || &bytes[0..2] != b"MZ" {
         return Err("downloaded file is not a valid Windows executable".into());
     }
     on_progress("verify", bytes.len() as u64, bytes.len() as u64);
-    // Fail-closed SHA-256 verification: never execute an unverified update binary.
     let actual = sha256_hex(&bytes);
     if !actual.eq_ignore_ascii_case(&info.expected_sha256) {
         return Err("SHA-256 checksum mismatch".into());
@@ -425,24 +669,28 @@ where
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
         .collect();
     let dst = env::temp_dir().join(format!("smart-t9-dl-{safe_ver}.exe"));
-    {
-        let mut f = File::create(&dst).map_err(|e| format!("failed to write temp exe: {e}"))?;
-        f.write_all(&bytes).map_err(|e| format!("write error: {e}"))?;
-        f.sync_all().map_err(|e| format!("sync error: {e}"))?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&dst)?;
+        f.write_all(&bytes)?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&dst);
+        return Err(format!("failed to write temp exe: {e}"));
     }
-    let _ = fs::metadata(&dst).map_err(|e| e.to_string())?;
 
-    Command::new(&dst)
+    if let Err(e) = Command::new(&dst)
         .arg("--install-silent")
         .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("failed to launch updater: {e}"))?;
+    {
+        let _ = fs::remove_file(&dst);
+        return Err(format!("failed to launch updater: {e}"));
+    }
     Ok(dst)
 }
 
-// =========================================================================
 // Minimal FIPS 180-4 SHA-256 (zero external crate dependencies)
-// =========================================================================
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -508,7 +756,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
     let mut out = String::with_capacity(64);
     for word in h {
-        out.push_str(&format!("{word:08x}"));
+        let _ = write!(out, "{word:08x}");
     }
     out
 }
