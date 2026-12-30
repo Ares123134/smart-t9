@@ -680,6 +680,56 @@ fn cmd_test(args: &[String]) {
         ("t,fk", "ебал"),
         ("t,kfy", "еблан"),
         ("pft,fkcz", "заебался"),
+        // Unseen compounds / profanity / slang caught purely via char-LM phonotactics (zero hardcoded words)
+        ("gbplfkbp", "пиздализ"),
+        ("gbplfnj", "пиздато"),
+        ("gbplfnsq", "пиздатый"),
+        ("gbplf,jk", "пиздабол"),
+        ("pft,fkb", "заебали"),
+        ("pft,fkf", "заебала"),
+        ("pft,fkbcm", "заебались"),
+        ("pft,tim", "заебешь"),
+        ("f[etyyj", "ахуенно"),
+        ("f[ebntkmyj", "ахуительно"),
+        ("f[etnm", "ахуеть"),
+        ("dst,sdf.cm", "выебываюсь"),
+        ("gjl]t,yek", "подъебнул"),
+        ("hfp]t,fk", "разъебал"),
+        ("ljk,ft,", "долбаеб"),
+        ("t,kfybot", "ебланище"),
+        ("[etdsq", "хуевый"),
+        ("yft,fkjdj", "наебалово"),
+        // Unseen EN tech/brand words typed on RU layout via char-LM phonotactics
+        ("уеуктшч", "eternix"),
+        ("куафсещк", "refactor"),
+        ("вуигп", "debug"),
+        ("ыукву", "serde"),
+        ("ьфддщс", "malloc"),
+        ("сщташп", "config"),
+        // Extra code / translit / hex traps (MUST KEEP!)
+        ("println", "println"),
+        ("hashmap", "hashmap"),
+        ("vecdeque", "vecdeque"),
+        ("winhttp", "winhttp"),
+        ("dwmapi", "dwmapi"),
+        ("constexpr", "constexpr"),
+        ("nullptr", "nullptr"),
+        ("deadbeef", "deadbeef"),
+        ("wasdwasd", "wasdwasd"),
+        ("foo,bar", "foo,bar"),
+        ("key,val", "key,val"),
+        ("src,dst", "src,dst"),
+        ("cmd.exe", "cmd.exe"),
+        ("main.rs", "main.rs"),
+        ("hello,world", "hello,world"),
+        ("privet", "privet"),
+        ("spasibo", "spasibo"),
+        ("horosho", "horosho"),
+        ("pizdec", "pizdec"),
+        ("chelik", "chelik"),
+        ("you're", "you're"),
+        ("we'll", "we'll"),
+        ("they've", "they've"),
         ("[eq", "хуй"),
         ("gj[eq", "похуй"),
         ("yf[eq", "нахуй"),
@@ -786,6 +836,17 @@ fn cmd_test(args: &[String]) {
             println!("FAIL [layout] '{inp}' -> got='{got}' expected='{exp}' (score={:.2}, skip={:?})", r.typed_score, r.skipped_reason);
         }
     }
+
+    // Personal self-learned slang (`user_state.bin`) picked up automatically by layout swap.
+    let mut user_learned = UserProfile::new();
+    let custom_word: Vec<char> = "кекв".chars().collect();
+    user_learned.record_unknown_accept(&custom_word);
+    let r_learned = analyze_word("rtrd", &make_gaps("rtrd", 160), &cfg_lay, &model, &user_learned, &timing);
+    assert_eq!(
+        r_learned.correction.as_ref().map(|c| c.fixed.as_str()),
+        Some("кекв"),
+        "user-accepted word must be recovered via layout swap"
+    );
 
     // Retroactive 1-2 char layout prefix mapping (`z t,fk` -> `я ебал`, `z yt pyf.` -> `я не знаю`).
     assert_eq!(map_preceding_short_for_layout("z", Script::Cyrillic, &model, &user).as_deref(), Some("я"));

@@ -92,7 +92,7 @@ pub fn analyze_word(
         if cfg.autofix_layout {
             // 1. Full-token layout swap (covers `,kz` -> `бля`, `t,fk` -> `ебал`, `pyf.` -> `знаю`, `nj;t` -> `тоже`).
             if len >= 3 {
-                if let Some(corr) = try_layout_swap(original, chars, -99.0, false, cfg, model, user) {
+                if let Some(corr) = try_layout_swap(original, chars, -99.0, None, false, cfg, model, user) {
                     return AnalysisResult {
                         typed_score: -99.0,
                         typed_known: false,
@@ -227,7 +227,7 @@ pub fn analyze_word(
 
     // Optional automatic keyboard-layout swap (`ghbdtn -> привет`, `руддщ -> hello`), OFF by default.
     if cfg.autofix_layout && !typed_known && len >= 3 && typed_score < -15.0 {
-        if let Some(corr) = try_layout_swap(original, chars, typed_score, typed_known, cfg, model, user) {
+        if let Some(corr) = try_layout_swap(original, chars, typed_score, Some(typed_char_lp), typed_known, cfg, model, user) {
             return AnalysisResult {
                 typed_score,
                 typed_known,
@@ -803,10 +803,69 @@ pub fn map_preceding_short_for_layout(
     Some(mapped_raw[..mlen].iter().collect())
 }
 
+#[inline]
+fn has_vowel(norm: &[char], script: Script) -> bool {
+    match script {
+        Script::Cyrillic => norm
+            .iter()
+            .any(|&c| matches!(c, 'а' | 'е' | 'и' | 'о' | 'у' | 'ы' | 'э' | 'ю' | 'я')),
+        Script::Latin => norm
+            .iter()
+            .any(|&c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y')),
+        Script::Other => false,
+    }
+}
+
+/// Returns `true` if a punctuation-bearing ASCII token looks like code, math, or English
+/// (`foo,bar`, `don't`, `user.name`, `x,y,z`, `i'm`), so phonotactic layout fallback skips it.
+fn is_punctuated_latin_phrase(chars: &[char], model: &LanguageModel) -> bool {
+    let mut run = [0 as char; MAX_WORD];
+    let mut run_len = 0usize;
+    let mut long_runs = 0usize;
+    let mut english_runs = 0usize;
+
+    let mut check_run = |buf: &[char], after_char: Option<char>| -> bool {
+        if buf.len() < 2 {
+            return false;
+        }
+        long_runs += 1;
+        let known = model.lookup_word_logp(buf, Script::Latin).is_some();
+        if after_char == Some('\'') && known {
+            return true;
+        }
+        let plausible_en = known
+            || (buf.len() >= 3 && (model.score_char_lm(buf, Script::Latin) / buf.len() as f32) >= -4.8);
+        if plausible_en {
+            english_runs += 1;
+        }
+        false
+    };
+
+    for &c in chars {
+        if c.is_ascii_alphabetic() {
+            if run_len < MAX_WORD {
+                run[run_len] = c.to_ascii_lowercase();
+                run_len += 1;
+            }
+        } else {
+            if check_run(&run[..run_len], Some(c)) {
+                return true;
+            }
+            run_len = 0;
+        }
+    }
+    if check_run(&run[..run_len], None) {
+        return true;
+    }
+    long_runs == 0 || english_runs == long_runs
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_layout_swap(
     original: &str,
     chars: &[char],
     typed_score: f32,
+    typed_char_lp: Option<f32>,
     typed_known: bool,
     cfg: &Config,
     model: &LanguageModel,
@@ -825,9 +884,10 @@ fn try_layout_swap(
     let mut mapped_raw = [0 as char; MAX_WORD];
     let mut mapped_norm = [0 as char; MAX_WORD];
     let (target_script, mlen) = try_map_layout(chars, &mut mapped_raw, &mut mapped_norm)?;
-    let (cand_score, cand_uni_opt, _) = model.score_word(&mapped_norm[..mlen], target_script, cfg.unigram_weight);
+    let (cand_score, cand_uni_opt, cand_char_lp) = model.score_word(&mapped_norm[..mlen], target_script, cfg.unigram_weight);
     let has_layout_punct = chars.iter().any(|&c| is_en_layout_punct(c));
     let is_morph = target_script == Script::Cyrillic && model.is_morph_word(&mapped_norm[..mlen]);
+    let user_known = user.accept_count(&mapped_norm[..mlen]) >= 1 && (mlen >= 4 || has_layout_punct);
 
     let min_uni = match (mlen, has_layout_punct) {
         (3, true) => -12.5,  // `,kz` -> `бля`, `[eq` -> `хуй`, `'nj` -> `это`
@@ -838,15 +898,69 @@ fn try_layout_swap(
         (_, false) => -16.5,
     };
 
-    let accepted = match cand_uni_opt {
+    let mut accepted = match cand_uni_opt {
         Some(lp) => lp >= min_uni,
         None => is_morph && ((has_layout_punct && mlen >= 5) || (!has_layout_punct && mlen >= 6 && typed_score < -25.0)),
     };
+
+    // Personal self-learned slang/names from `user_state.bin` (hashed only, zero plaintext).
+    if !accepted && user_known {
+        let raw_dead = if has_layout_punct {
+            !is_punctuated_latin_phrase(chars, model)
+        } else {
+            typed_char_lp.is_some_and(|lp| (lp / mlen as f32) <= -6.2)
+        };
+        if raw_dead {
+            accepted = true;
+        }
+    }
+
+    // Phonotactic char-LM fallback for unseen compounds/profanity/neologisms (`gbplfkbp -> пиздализ`,
+    // `pft,fkb -> заебали`, `f[etyyj -> ахуенно`, `уеуктшч -> eternix`) — zero hardcoded words.
+    if !accepted && has_vowel(&mapped_norm[..mlen], target_script) {
+        let cand_per_ch = cand_char_lp / mlen as f32;
+        let bad_ru_edges = target_script == Script::Cyrillic
+            && (matches!(mapped_norm[0], 'ь' | 'ъ') || mapped_norm[mlen - 1] == 'ъ');
+        // If trailing sentence punctuation follows an already-known Russian stem (`ghbdtn,` -> `привет` + `,`),
+        // leave the punctuation intact instead of absorbing it as a letter (`приветб`).
+        let trailing_punct_after_known = is_trailing_sentence_punct(chars[mlen - 1])
+            && mlen >= 4
+            && (model.lookup_word_logp(&mapped_norm[..mlen - 1], target_script).is_some()
+                || (target_script == Script::Cyrillic && model.is_morph_word(&mapped_norm[..mlen - 1])));
+        if !bad_ru_edges && !trailing_punct_after_known {
+            if has_layout_punct && target_script == Script::Cyrillic && mlen >= 5 {
+                let min_cand_per_ch = if mlen == 5 { -5.25 } else { -5.75 };
+                if cand_per_ch >= min_cand_per_ch && !is_punctuated_latin_phrase(chars, model) {
+                    accepted = true;
+                }
+            } else if !has_layout_punct {
+                if let Some(raw_lp) = typed_char_lp {
+                    let raw_per_ch = raw_lp / mlen as f32;
+                    let delta_per_ch = cand_per_ch - raw_per_ch;
+                    let ok = match target_script {
+                        Script::Cyrillic => mlen >= 6 && raw_per_ch <= -7.5 && cand_per_ch >= -5.5 && delta_per_ch >= 2.8,
+                        Script::Latin => mlen >= 5 && raw_per_ch <= -7.0 && cand_per_ch >= -4.8 && delta_per_ch >= 2.8,
+                        Script::Other => false,
+                    };
+                    if ok {
+                        accepted = true;
+                    }
+                }
+            }
+        }
+    }
+
     if !accepted {
         return None;
     }
     let gain = cand_score - typed_score;
-    let min_gain = if cand_uni_opt.is_some() { 8.0 } else { 12.0 };
+    let min_gain = if user_known {
+        2.0
+    } else if cand_uni_opt.is_some() {
+        8.0
+    } else {
+        12.0
+    };
     if gain < min_gain {
         return None;
     }
