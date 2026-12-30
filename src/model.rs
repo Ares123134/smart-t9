@@ -7,7 +7,13 @@
 //! 3. `morph_bloom`: Bloom filter (~2.0 MB, 8 hashes, ~0.4% FPR) of clean dictionary wordforms.
 
 use crate::hash::{bloom_pair, fp48, hash_morph, hash_ngram, hash_word, slot_index, MASK48};
-use crate::layout::{detect_script, normalize_char, Script};
+use crate::layout::{detect_script, is_valid_hyphenated_cyrillic, normalize_char, Script};
+use crate::model_v3::{
+    assemble_v3_blob, bigram_fp32, bigram_key_hash, char_fp37, pack_table5, pack_table6, quant_range,
+    read_v3_alphabets, word_fp39, V3ModelView, BG_PMI_MAX, BG_PMI_MIN, V3_VERSION,
+};
+use crate::fuse8::OwnedFuse8;
+use crate::neural::{MlpHead, S3Neural};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -82,6 +88,21 @@ pub struct ModelStats {
     pub file_bytes: usize,
 }
 
+pub enum V3Backing {
+    Static(&'static [u8]),
+    Owned(Box<[u8]>),
+}
+
+impl V3Backing {
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            V3Backing::Static(b) => b,
+            V3Backing::Owned(b) => b.as_ref(),
+        }
+    }
+}
+
 pub struct LanguageModel {
     char_table: Vec<u64>,
     char_mask: usize,
@@ -90,6 +111,15 @@ pub struct LanguageModel {
     /// Power-of-two byte buffer (`0` bytes when disabled).
     morph_bloom: Vec<u8>,
     morph_bit_mask: u64,
+    /// Optional zero-copy `ST9M` v3 backend (when present, supersedes v2 hash tables).
+    v3_data: Option<V3Backing>,
+    v3_word_entries: usize,
+    v3_word_slots: usize,
+    v3_char_entries: usize,
+    v3_char_slots: usize,
+    v3_bigram_entries: usize,
+    v3_morph_bytes: usize,
+    v3_file_bytes: usize,
     pub cyr_alphabet: Vec<char>,
     pub lat_alphabet: Vec<char>,
     pub char_entries: usize,
@@ -105,6 +135,14 @@ impl LanguageModel {
             word_mask: 15,
             morph_bloom: Vec::new(),
             morph_bit_mask: 0,
+            v3_data: None,
+            v3_word_entries: 0,
+            v3_word_slots: 0,
+            v3_char_entries: 0,
+            v3_char_slots: 0,
+            v3_bigram_entries: 0,
+            v3_morph_bytes: 0,
+            v3_file_bytes: 0,
             cyr_alphabet: Vec::new(),
             lat_alphabet: Vec::new(),
             char_entries: 0,
@@ -112,7 +150,96 @@ impl LanguageModel {
         }
     }
 
+    #[inline(always)]
+    pub fn is_v3(&self) -> bool {
+        self.v3_data.is_some()
+    }
+
+    #[inline(always)]
+    pub fn v3_view(&self) -> Option<V3ModelView<'_>> {
+        self.v3_data.as_ref().and_then(|d| V3ModelView::from_bytes(d.as_slice()))
+    }
+
+    #[inline(always)]
+    pub fn has_bigram(&self) -> bool {
+        self.v3_bigram_entries > 0
+    }
+
+    #[inline(always)]
+    pub fn has_neural(&self) -> bool {
+        self.v3_view().is_some_and(|v| v.neural.is_some())
+    }
+
+    #[inline(always)]
+    pub fn neural_view(&self) -> Option<S3Neural<'_>> {
+        self.v3_view()?.neural
+    }
+
+    #[inline(always)]
+    pub fn chooser_view(&self) -> Option<MlpHead<'_>> {
+        self.v3_view()?.chooser
+    }
+
+    #[inline(always)]
+    pub fn lookback_view(&self) -> Option<MlpHead<'_>> {
+        self.v3_view()?.lookback
+    }
+
+    pub fn from_static_bytes(bytes: &'static [u8]) -> std::io::Result<Self> {
+        if bytes.len() >= 8 && &bytes[0..4] == MAGIC {
+            let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            if ver == V3_VERSION {
+                let view = V3ModelView::from_bytes(bytes).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid ST9M v3 blob")
+                })?;
+                let (cyr_alphabet, lat_alphabet) = read_v3_alphabets(bytes).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid ST9M v3 alphabets")
+                })?;
+                let we = view.word_entries();
+                let ws = view.word_slots();
+                let ce = view.char_entries();
+                let cs = view.char_slots();
+                let bg = view.bigram_entries();
+                let mb = view.morph_bytes();
+                let fb = view.file_bytes;
+                return Ok(Self {
+                    char_table: Vec::new(),
+                    char_mask: 0,
+                    word_table: Vec::new(),
+                    word_mask: 0,
+                    morph_bloom: Vec::new(),
+                    morph_bit_mask: 0,
+                    v3_word_entries: we,
+                    v3_word_slots: ws,
+                    v3_char_entries: ce,
+                    v3_char_slots: cs,
+                    v3_bigram_entries: bg,
+                    v3_morph_bytes: mb,
+                    v3_file_bytes: fb,
+                    cyr_alphabet,
+                    lat_alphabet,
+                    char_entries: ce,
+                    word_entries: we,
+                    v3_data: Some(V3Backing::Static(bytes)),
+                });
+            }
+        }
+        Self::load_from_bytes(bytes)
+    }
+
     pub fn stats(&self) -> ModelStats {
+        if self.v3_data.is_some() {
+            return ModelStats {
+                char_entries: self.v3_char_entries,
+                char_slots: self.v3_char_slots,
+                word_entries: self.v3_word_entries,
+                word_slots: self.v3_word_slots,
+                bloom_bytes: self.v3_morph_bytes,
+                cyr_alphabet_len: self.cyr_alphabet.len(),
+                lat_alphabet_len: self.lat_alphabet.len(),
+                file_bytes: self.v3_file_bytes,
+            };
+        }
         let header_bytes = 4 * 10 + (self.cyr_alphabet.len() + self.lat_alphabet.len()) * 4;
         ModelStats {
             char_entries: self.char_entries,
@@ -135,9 +262,12 @@ impl LanguageModel {
         }
     }
 
-    /// True if `word_norm` appears in the compiled morphological Bloom filter.
+    /// True if `word_norm` appears in the compiled morphological filter (Bloom8 in v2, BinaryFuse8 in v3).
     #[inline]
     pub fn is_morph_word(&self, word_norm: &[char]) -> bool {
+        if let Some(v3) = self.v3_view() {
+            return v3.is_morph_word(word_norm);
+        }
         if self.morph_bloom.is_empty() {
             return false;
         }
@@ -153,7 +283,15 @@ impl LanguageModel {
     }
 
     #[inline]
+    pub fn lookup_bigram_pmi(&self, prev_norm: &[char], next_norm: &[char], script: Script) -> Option<f32> {
+        self.v3_view()?.lookup_bigram_pmi(prev_norm, next_norm, script)
+    }
+
+    #[inline]
     pub fn lookup_word_logp(&self, word_norm: &[char], script: Script) -> Option<f32> {
+        if let Some(v3) = self.v3_view() {
+            return v3.lookup_word_logp(word_norm, script);
+        }
         let wanted = script_tag(script);
         if wanted == 0 {
             return None;
@@ -203,6 +341,9 @@ impl LanguageModel {
 
     /// True string-level log probability under char 6-gram Stupid Backoff LM.
     pub fn score_char_lm(&self, word_norm: &[char], script: Script) -> f32 {
+        if let Some(v3) = self.v3_view() {
+            return v3.score_char_lm(word_norm, script);
+        }
         let (start, end) = match script {
             Script::Cyrillic => (START_CYR, END_CYR),
             Script::Latin => (START_LAT, END_LAT),
@@ -282,14 +423,91 @@ impl LanguageModel {
         w.flush()
     }
 
-    /// Single-pass chunked load from disk — avoids doubling peak RAM during startup.
+    /// Load `ST9M` v2 or v3 from disk (auto-detects version header).
     pub fn load(path: &Path) -> std::io::Result<Self> {
+        let mut head = [0u8; 8];
+        {
+            let mut f = File::open(path)?;
+            f.read_exact(&mut head)?;
+        }
+        if &head[0..4] == MAGIC && u32::from_le_bytes(head[4..8].try_into().unwrap()) == V3_VERSION {
+            let bytes = fs::read(path)?.into_boxed_slice();
+            let view = V3ModelView::from_bytes(&bytes).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid ST9M v3 file")
+            })?;
+            let (cyr_alphabet, lat_alphabet) = read_v3_alphabets(&bytes).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid ST9M v3 alphabets")
+            })?;
+            let we = view.word_entries();
+            let ws = view.word_slots();
+            let ce = view.char_entries();
+            let cs = view.char_slots();
+            let bg = view.bigram_entries();
+            let mb = view.morph_bytes();
+            let fb = view.file_bytes;
+            return Ok(Self {
+                char_table: Vec::new(),
+                char_mask: 0,
+                word_table: Vec::new(),
+                word_mask: 0,
+                morph_bloom: Vec::new(),
+                morph_bit_mask: 0,
+                v3_word_entries: we,
+                v3_word_slots: ws,
+                v3_char_entries: ce,
+                v3_char_slots: cs,
+                v3_bigram_entries: bg,
+                v3_morph_bytes: mb,
+                v3_file_bytes: fb,
+                cyr_alphabet,
+                lat_alphabet,
+                char_entries: ce,
+                word_entries: we,
+                v3_data: Some(V3Backing::Owned(bytes)),
+            });
+        }
         let r = BufReader::with_capacity(64 * 1024, File::open(path)?);
         Self::load_from_reader(r)
     }
 
     /// Load directly from embedded bytes (`include_bytes!`) without unpacking to disk.
     pub fn load_from_bytes(bytes: &[u8]) -> std::io::Result<Self> {
+        if bytes.len() >= 8 && &bytes[0..4] == MAGIC && u32::from_le_bytes(bytes[4..8].try_into().unwrap()) == V3_VERSION {
+            let owned = bytes.to_vec().into_boxed_slice();
+            let view = V3ModelView::from_bytes(&owned).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid ST9M v3 bytes")
+            })?;
+            let (cyr_alphabet, lat_alphabet) = read_v3_alphabets(&owned).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid ST9M v3 alphabets")
+            })?;
+            let we = view.word_entries();
+            let ws = view.word_slots();
+            let ce = view.char_entries();
+            let cs = view.char_slots();
+            let bg = view.bigram_entries();
+            let mb = view.morph_bytes();
+            let fb = view.file_bytes;
+            return Ok(Self {
+                char_table: Vec::new(),
+                char_mask: 0,
+                word_table: Vec::new(),
+                word_mask: 0,
+                morph_bloom: Vec::new(),
+                morph_bit_mask: 0,
+                v3_word_entries: we,
+                v3_word_slots: ws,
+                v3_char_entries: ce,
+                v3_char_slots: cs,
+                v3_bigram_entries: bg,
+                v3_morph_bytes: mb,
+                v3_file_bytes: fb,
+                cyr_alphabet,
+                lat_alphabet,
+                char_entries: ce,
+                word_entries: we,
+                v3_data: Some(V3Backing::Owned(owned)),
+            });
+        }
         Self::load_from_reader(std::io::Cursor::new(bytes))
     }
 
@@ -350,6 +568,14 @@ impl LanguageModel {
             word_mask: word_slots - 1,
             morph_bloom,
             morph_bit_mask,
+            v3_data: None,
+            v3_word_entries: 0,
+            v3_word_slots: 0,
+            v3_char_entries: 0,
+            v3_char_slots: 0,
+            v3_bigram_entries: 0,
+            v3_morph_bytes: 0,
+            v3_file_bytes: 0,
             cyr_alphabet,
             lat_alphabet,
             char_entries,
@@ -429,7 +655,10 @@ pub fn ingest_freq_file(path: &Path, target: &mut HashMap<Vec<char>, u64>, min_c
             continue;
         }
         let norm: Vec<char> = raw_word.chars().map(normalize_char).collect();
-        if norm.is_empty() || norm.len() > 28 || detect_script(&norm) == Script::Other {
+        if norm.is_empty() || norm.len() > 28 {
+            continue;
+        }
+        if detect_script(&norm) == Script::Other && !is_valid_hyphenated_cyrillic(&norm) {
             continue;
         }
         *target.entry(norm).or_insert(0) += cnt;
@@ -593,6 +822,9 @@ pub fn train_model(
 
     let mut padded: Vec<char> = Vec::with_capacity(40);
     for &(word, w, script) in &filtered {
+        if word.contains(&'-') {
+            continue;
+        }
         let (start, end) = match script {
             Script::Cyrillic => (START_CYR, END_CYR),
             Script::Latin => (START_LAT, END_LAT),
@@ -723,9 +955,414 @@ pub fn train_model(
         word_mask,
         morph_bloom,
         morph_bit_mask,
+        v3_data: None,
+        v3_word_entries: 0,
+        v3_word_slots: 0,
+        v3_char_entries: 0,
+        v3_char_slots: 0,
+        v3_bigram_entries: 0,
+        v3_morph_bytes: 0,
+        v3_file_bytes: 0,
         cyr_alphabet,
         lat_alphabet,
         char_entries: char_inserted,
         word_entries: word_inserted,
     }
+}
+
+/// Build a compact `ST9M` v3 blob with fastrange Robin Hood 6B word/char tables,
+/// Binary Fuse8 morph filter (~1.13 B/key), 5B bigram PMI table, and optional
+/// `ST9N` neural encoder + `ST9P` chooser/lookback MLP heads.
+#[allow(clippy::too_many_arguments)]
+pub fn build_v3_blob(
+    word_counts: &HashMap<Vec<char>, u64>,
+    protected_morph_hashes: &std::collections::HashSet<u64>,
+    protected_rank: &std::collections::HashSet<u64>,
+    morph_paths: &[std::path::PathBuf],
+    bigram_tsv: Option<&Path>,
+    neural_bin: Option<&Path>,
+    chooser_bin: Option<&Path>,
+    lookback_bin: Option<&Path>,
+    opts: &TrainOptions,
+    sanitize_typos: bool,
+) -> std::io::Result<Vec<u8>> {
+    let mut cyr_total: u64 = 0;
+    let mut lat_total: u64 = 0;
+    let mut cyr_chars: HashMap<char, u64> = HashMap::new();
+    let mut lat_chars: HashMap<char, u64> = HashMap::new();
+
+    // Optional corpus typo sanitization: drop low-freq non-morph/non-rank Cyrillic words
+    // that start with `ь`/`ъ` OR have an edit-1 neighbor >= 25x more frequent.
+    // Pre-collect all bare forms of high-frequency Russian hyphenated words (`что-то -> чтото`,
+    // `какое-то -> какоето`, `по-прежнему -> попрежнему`, `когда-нибудь -> когданибудь`)
+    // so neither `word_table` nor `morph_fuse8` protects missing-hyphen spellings!
+    let mut dropped_hyph_bare: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    if sanitize_typos {
+        let mut bare_buf: Vec<char> = Vec::with_capacity(32);
+        for (word, &hc) in word_counts {
+            if hc >= 80 && is_valid_hyphenated_cyrillic(word) {
+                bare_buf.clear();
+                bare_buf.extend(word.iter().copied().filter(|&c| c != '-'));
+                let bare_cnt = word_counts.get(&bare_buf).copied().unwrap_or(0);
+                if hc >= bare_cnt.saturating_mul(6) {
+                    dropped_hyph_bare.insert(hash_morph(&bare_buf));
+                }
+            }
+        }
+    }
+
+    let mut dropped_typos = 0usize;
+    let mut filtered: Vec<(&[char], u64, Script)> = Vec::with_capacity(word_counts.len());
+    for (word, &cnt) in word_counts {
+        let is_hyph_cyr = is_valid_hyphenated_cyrillic(word);
+        let script = if is_hyph_cyr { Script::Cyrillic } else { detect_script(word) };
+        let floor = match script {
+            Script::Cyrillic => if is_hyph_cyr { opts.min_ru_word_count.max(80) } else { opts.min_ru_word_count },
+            Script::Latin => opts.min_en_word_count,
+            Script::Other => continue,
+        };
+        if cnt < floor {
+            continue;
+        }
+        if !is_hyph_cyr && sanitize_typos && script == Script::Cyrillic && dropped_hyph_bare.contains(&hash_morph(word)) {
+            dropped_typos += 1;
+            continue;
+        }
+        if !is_hyph_cyr && sanitize_typos && matches!(script, Script::Cyrillic | Script::Latin) {
+            if script == Script::Cyrillic && matches!(word[0], 'ь' | 'ъ') {
+                dropped_typos += 1;
+                continue;
+            }
+            let protect = script == Script::Cyrillic
+                && (protected_morph_hashes.contains(&hash_morph(word))
+                    || protected_rank.contains(&hash_word(word)));
+            let cnt_cap = if script == Script::Cyrillic { 10_000 } else { 15_000 };
+            if ((script == Script::Cyrillic && word.len() >= 4) || (script == Script::Latin && word.len() >= 3))
+                && cnt < cnt_cap
+                && !protect
+            {
+                let ratio_cut = match script {
+                    Script::Latin => 400,
+                    _ => if cnt < 450 { 40 } else { 30 },
+                };
+                // Fast check for edit-1 higher-frequency neighbor via 1-char deletion / adjacent swap
+                let mut is_likely_typo = false;
+                let mut tmp = Vec::with_capacity(word.len() + 2);
+                // Check deletion (only len >= 4 so 3-letter words like `git` aren't dropped for `it`!)
+                if word.len() >= 4 {
+                    for i in 0..word.len() {
+                        tmp.clear();
+                        tmp.extend_from_slice(&word[..i]);
+                        tmp.extend_from_slice(&word[i + 1..]);
+                        if let Some(&nc) = word_counts.get(&tmp) {
+                            let rc = if script == Script::Cyrillic && word.len() >= 5 && protected_morph_hashes.contains(&hash_morph(&tmp)) {
+                                20
+                            } else {
+                                ratio_cut
+                            };
+                            if nc >= cnt.saturating_mul(rc) {
+                                is_likely_typo = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Check transposition (`teh` -> `the`, `becuase` -> `because`)
+                if !is_likely_typo {
+                    tmp.clear();
+                    tmp.extend_from_slice(word);
+                    for i in 0..word.len() - 1 {
+                        if tmp[i] == tmp[i + 1] {
+                            continue;
+                        }
+                        tmp.swap(i, i + 1);
+                        if let Some(&nc) = word_counts.get(&tmp) {
+                            if nc >= cnt.saturating_mul(ratio_cut) {
+                                is_likely_typo = true;
+                                break;
+                            }
+                        }
+                        tmp.swap(i, i + 1);
+                    }
+                }
+                // Check common phonetic single-char confusion (`помошник` -> `помощник`, `приемлимо` -> `приемлемо`,
+                // `препядствия` -> `препятствия`, `сначало` -> `сначала`, `можна` -> `можно`).
+                // Only on len >= 5 for morph-verified 18x up to cnt < 3500, or len == 4 strict (120x / 400x EN),
+                // so genuine slang pairs (`нехуй` vs `нахуй`) and short EN (`git`) survive!
+                if !is_likely_typo && word.len() >= 4 && cnt < 3500 {
+                    tmp.clear();
+                    tmp.extend_from_slice(word);
+                    for i in 0..word.len() {
+                        let orig = tmp[i];
+                        for &alt in crate::layout::phonetic_confusions(orig, script) {
+                            tmp[i] = alt;
+                            if let Some(&nc) = word_counts.get(&tmp) {
+                                let p_ratio = if script == Script::Latin {
+                                    400
+                                } else if word.len() >= 5 && protected_morph_hashes.contains(&hash_morph(&tmp)) {
+                                    18
+                                } else if cnt < 450 {
+                                    120
+                                } else {
+                                    continue;
+                                };
+                                if nc >= cnt.saturating_mul(p_ratio) {
+                                    is_likely_typo = true;
+                                    break;
+                                }
+                            }
+                        }
+                        tmp[i] = orig;
+                        if is_likely_typo {
+                            break;
+                        }
+                    }
+                }
+                // Check missing-letter insertion into a morph-verified Russian word (`сумашедший` -> `сумасшедший`,
+                // `имунная` -> `иммунная`, `занятся` -> `заняться`, `вобще` -> `вообще`, `агенство` -> `агентство`).
+                if !is_likely_typo && script == Script::Cyrillic && word.len() >= 5 && cnt < 3500 {
+                    const COMMON_INS: &[char] = &['ь', 'ъ', 'с', 'т', 'н', 'м', 'л', 'о', 'а', 'е', 'и', 'р', 'к', 'п', 'в', 'д'];
+                    for i in 0..=word.len() {
+                        for &ins_ch in COMMON_INS {
+                            let is_dup = (i > 0 && word[i - 1] == ins_ch) || (i < word.len() && word[i] == ins_ch);
+                            if !is_dup && !matches!(ins_ch, 'ь' | 'ъ' | 'с' | 'т' | 'д' | 'в') {
+                                continue;
+                            }
+                            tmp.clear();
+                            tmp.extend_from_slice(&word[..i]);
+                            tmp.push(ins_ch);
+                            tmp.extend_from_slice(&word[i..]);
+                            if let Some(&nc) = word_counts.get(&tmp) {
+                                if protected_morph_hashes.contains(&hash_morph(&tmp)) && nc >= cnt.saturating_mul(18) {
+                                    is_likely_typo = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if is_likely_typo {
+                            break;
+                        }
+                    }
+                }
+                if is_likely_typo {
+                    dropped_typos += 1;
+                    continue;
+                }
+            }
+        }
+        filtered.push((word.as_slice(), cnt, script));
+        if !is_hyph_cyr {
+            match script {
+                Script::Cyrillic => {
+                    cyr_total += cnt;
+                    for &c in word {
+                        *cyr_chars.entry(c).or_insert(0) += cnt;
+                    }
+                }
+                Script::Latin => {
+                    lat_total += cnt;
+                    for &c in word {
+                        *lat_chars.entry(c).or_insert(0) += cnt;
+                    }
+                }
+                Script::Other => {}
+            }
+        }
+    }
+    if sanitize_typos {
+        println!("Sanitized {} likely corpus typos from word_table", dropped_typos);
+    }
+
+    let mut cyr_alphabet: Vec<char> = cyr_chars.into_keys().collect();
+    cyr_alphabet.sort();
+    let mut lat_alphabet: Vec<char> = lat_chars.into_keys().collect();
+    lat_alphabet.sort();
+
+    // Build char 1..6-gram items on the cleaned vocab
+    let mut ngram_counts: Vec<HashMap<Vec<char>, NgramAgg>> =
+        (0..MAX_ORDER).map(|_| HashMap::new()).collect();
+    let mut ctx_counts: Vec<HashMap<Vec<char>, u64>> =
+        (0..MAX_ORDER).map(|_| HashMap::new()).collect();
+    let mut cyr_char_total: u64 = 0;
+    let mut lat_char_total: u64 = 0;
+    let mut padded: Vec<char> = Vec::with_capacity(40);
+    for &(word, w, script) in &filtered {
+        if word.contains(&'-') {
+            continue;
+        }
+        let (start, end) = match script {
+            Script::Cyrillic => (START_CYR, END_CYR),
+            Script::Latin => (START_LAT, END_LAT),
+            Script::Other => continue,
+        };
+        padded.clear();
+        padded.push(start);
+        padded.extend_from_slice(word);
+        padded.push(end);
+        for i in 1..padded.len() {
+            match script {
+                Script::Cyrillic => cyr_char_total += w,
+                Script::Latin => lat_char_total += w,
+                Script::Other => {}
+            }
+            let max_k = (i + 1).min(MAX_ORDER);
+            for k in 1..=max_k {
+                let slice = &padded[(i + 1 - k)..=i];
+                let entry = ngram_counts[k - 1].entry(slice.to_vec()).or_default();
+                entry.weight = entry.weight.saturating_add(w);
+                entry.docs = entry.docs.saturating_add(1);
+                if k >= 2 {
+                    let ctx = &slice[..(k - 1)];
+                    *ctx_counts[k - 1].entry(ctx.to_vec()).or_insert(0) += w;
+                }
+            }
+        }
+    }
+
+    let mut char_items: Vec<(u64, u32, u16)> = Vec::new();
+    for k in 1..=MAX_ORDER {
+        let min_w = if k <= 2 {
+            (opts.min_ngram_count / 6).max(1)
+        } else if k == 3 {
+            (opts.min_ngram_count / 3).max(1)
+        } else {
+            opts.min_ngram_count.max(1)
+        };
+        let min_d = if k <= 4 { 1 } else { opts.min_ngram_docs };
+        for (gram, agg) in &ngram_counts[k - 1] {
+            if k > 1 && (agg.weight < min_w || agg.docs < min_d) {
+                continue;
+            }
+            let denom = if k == 1 {
+                let last = gram[0];
+                if ('а'..='я').contains(&last) || last == END_CYR {
+                    cyr_char_total.max(1)
+                } else {
+                    lat_char_total.max(1)
+                }
+            } else {
+                let ctx = &gram[..(k - 1)];
+                ctx_counts[k - 1].get(ctx).copied().unwrap_or(agg.weight).max(1)
+            };
+            let lp = ((agg.weight as f64) / (denom as f64)).ln() as f32;
+            let q = quant_range(lp, CHAR_LOGP_MIN, 0.0) as u16;
+            let h = hash_ngram(gram, k);
+            let fp = char_fp37(h);
+            let lo = fp as u32;
+            let hi = (((fp >> 32) as u16) << 11) | (((k as u16) & 7) << 8) | q;
+            char_items.push((h, lo, hi));
+        }
+    }
+    let char_sec = pack_table6(&char_items, 0.80, CHAR_LOGP_MIN, 0.0);
+    let mut word_items: Vec<(u64, u32, u16)> = Vec::with_capacity(filtered.len());
+    for &(word, cnt, script) in &filtered {
+        let (denom, is_lat) = match script {
+            Script::Cyrillic => (cyr_total.max(1), 0u16),
+            Script::Latin => (lat_total.max(1), 1u16),
+            Script::Other => continue,
+        };
+        let lp = ((cnt as f64) / (denom as f64)).ln() as f32;
+        let q = quant_range(lp, WORD_LOGP_MIN, 0.0) as u16;
+        let h = hash_word(word);
+        let fp = word_fp39(h);
+        let lo = fp as u32;
+        let hi = (((fp >> 32) as u16) << 9) | (is_lat << 8) | q;
+        word_items.push((h, lo, hi));
+    }
+    let word_sec = pack_table6(&word_items, 0.80, WORD_LOGP_MIN, 0.0);
+
+    // Binary Fuse8 morphological filter (~1.13 B/key)
+    let morph_fuse = if !morph_paths.is_empty() {
+        let mut keys: Vec<u64> = Vec::with_capacity(1_500_000);
+        for p in morph_paths {
+            let reader = BufReader::new(File::open(p)?);
+            for line in reader.lines() {
+                let line = line?;
+                let raw = line.trim();
+                if raw.is_empty() { continue; }
+                let rc: Vec<char> = raw.chars().collect();
+                if rc.len() < 3 || rc.len() > 32 { continue; }
+                if rc.len() <= 3 && rc.iter().all(|c| c.is_uppercase()) { continue; }
+                let norm: Vec<char> = rc.iter().map(|&c| normalize_char(c)).collect();
+                if detect_script(&norm) == Script::Other && !is_valid_hyphenated_cyrillic(&norm) { continue; }
+                let mh = hash_morph(&norm);
+                if dropped_hyph_bare.contains(&mh) { continue; }
+                keys.push(mh);
+            }
+        }
+        let fuse = OwnedFuse8::build(&mut keys)
+            .map_err(std::io::Error::other)?;
+        println!("Built morph BinaryFuse8: {} keys -> {:.2} MB ({:.3} B/key)", fuse.num_keys, fuse.fps.len() as f64 / (1024.0 * 1024.0), fuse.fps.len() as f64 / fuse.num_keys.max(1) as f64);
+        Some(fuse)
+    } else {
+        None
+    };
+
+    // Bigram PMI table (5 B/slot)
+    let bigram_sec = if let Some(bp) = bigram_tsv {
+        let reader = BufReader::new(File::open(bp)?);
+        let mut bg_items: Vec<(u64, u32, u8)> = Vec::new();
+        let mut pa = Vec::with_capacity(28);
+        let mut pb = Vec::with_capacity(28);
+        for line in reader.lines() {
+            let line = line?;
+            let mut it = line.split('\t');
+            let (Some(lang), Some(a), Some(b), Some(pmi_s)) = (it.next(), it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            let Ok(pmi) = pmi_s.parse::<f32>() else { continue };
+            let sid = if lang == "ru" { 1u64 } else if lang == "en" { 2u64 } else { continue };
+            pa.clear();
+            pa.extend(a.chars().map(normalize_char));
+            pb.clear();
+            pb.extend(b.chars().map(normalize_char));
+            let h = bigram_key_hash(&pa, &pb, sid);
+            let fp = bigram_fp32(h);
+            let q = quant_range(pmi, BG_PMI_MIN, BG_PMI_MAX);
+            bg_items.push((h, fp, q));
+        }
+        let sec = pack_table5(&bg_items, 0.82, BG_PMI_MIN, BG_PMI_MAX);
+        println!("Built bigram table: {} entries -> {:.2} MB", bg_items.len(), sec.len() as f64 / (1024.0 * 1024.0));
+        Some(sec)
+    } else {
+        None
+    };
+
+    let neural_sec = match neural_bin {
+        Some(p) => Some(fs::read(p)?),
+        None => None,
+    };
+    let chooser_sec = match chooser_bin {
+        Some(p) => Some(fs::read(p)?),
+        None => None,
+    };
+    let lookback_sec = match lookback_bin {
+        Some(p) => Some(fs::read(p)?),
+        None => None,
+    };
+
+    println!(
+        "v3 sections: word={:.2}MB ({} entries) | char={:.2}MB ({} entries) | morph={:.2}MB | bg={:.2}MB | nn={:.2}MB | ch={:.1}KB | lb={:.1}KB",
+        word_sec.len() as f64 / (1024.0 * 1024.0),
+        word_items.len(),
+        char_sec.len() as f64 / (1024.0 * 1024.0),
+        char_items.len(),
+        morph_fuse.as_ref().map(|f| f.fps.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0),
+        bigram_sec.as_ref().map(|b| b.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0),
+        neural_sec.as_ref().map(|b| b.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0),
+        chooser_sec.as_ref().map(|b| b.len() as f64 / 1024.0).unwrap_or(0.0),
+        lookback_sec.as_ref().map(|b| b.len() as f64 / 1024.0).unwrap_or(0.0),
+    );
+
+    Ok(assemble_v3_blob(
+        &cyr_alphabet,
+        &lat_alphabet,
+        &word_sec,
+        &char_sec,
+        morph_fuse.as_ref(),
+        bigram_sec.as_deref(),
+        neural_sec.as_deref(),
+        chooser_sec.as_deref(),
+        lookback_sec.as_deref(),
+    ))
 }

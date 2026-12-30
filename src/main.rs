@@ -27,13 +27,17 @@ fn main() {
 
     #[cfg(feature = "embed-model")]
     let model = {
-        let external = base_dir.join("data").join("model.bin");
-        if external.exists() {
-            LanguageModel::load(&external)
-                .or_else(|_| LanguageModel::load_from_bytes(EMBEDDED_MODEL))
+        let external = [
+            base_dir.join("data").join("model.bin"),
+            base_dir.join("data").join("model_v4.bin"),
+            base_dir.join("data").join("model_v3.bin"),
+        ];
+        if let Some(ext) = external.into_iter().find(|p| p.exists()) {
+            LanguageModel::load(&ext)
+                .or_else(|_| LanguageModel::from_static_bytes(EMBEDDED_MODEL))
                 .unwrap_or_else(|_| LanguageModel::empty())
         } else {
-            LanguageModel::load_from_bytes(EMBEDDED_MODEL).unwrap_or_else(|_| LanguageModel::empty())
+            LanguageModel::from_static_bytes(EMBEDDED_MODEL).unwrap_or_else(|_| LanguageModel::empty())
         }
     };
 
@@ -41,9 +45,14 @@ fn main() {
     let model = {
         let candidates = [
             base_dir.join("data").join("model.bin"),
+            base_dir.join("data").join("model_v4.bin"),
+            base_dir.join("data").join("model_v3.bin"),
             base_dir.join("model.bin"),
-            base_dir.join("..").join("..").join("data").join("model.bin"),
+            base_dir.join("model_v4.bin"),
+            base_dir.join("model_v3.bin"),
             PathBuf::from("data/model.bin"),
+            PathBuf::from("data/model_v4.bin"),
+            PathBuf::from("data/model_v3.bin"),
         ];
         candidates
             .into_iter()

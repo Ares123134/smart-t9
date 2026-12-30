@@ -178,7 +178,7 @@ impl Config {
 
     pub fn render_ini(&self) -> String {
         format!(
-"# smart-t9 v0.4.8 configuration
+"# smart-t9 v0.5.0 configuration
 # Hotkey pause/resume: Ctrl+Alt+P
 
 enabled = {}

@@ -1,9 +1,14 @@
 pub mod adaptive;
 pub mod config;
 pub mod engine;
+pub mod features;
+pub mod fuse8;
 pub mod hash;
 pub mod install;
 pub mod layout;
 pub mod model;
+pub mod model_v3;
+pub mod neural;
+pub mod smart_ctx;
 pub mod updater;
 pub mod win_hook;

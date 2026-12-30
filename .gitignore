@@ -4,8 +4,18 @@
 /*.exe
 /*.tmp
 
-# Raw training corpora (~70 MB, downloaded separately to retrain)
+# Raw training corpora & local eval/training caches
 /data/raw/
+/data/corpora/
+/data/eval/
+/tools/v3/cache/
+/tools/v3/ckpt/
+/tools/v3/*.pt
+/tools/v3/*.npz
+__pycache__/
+*.pyc
+/data/model_v3*.bin
+/data/model_v4*.bin
 
 # Personal runtime state (never commit)
 /config.ini

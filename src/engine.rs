@@ -27,6 +27,10 @@ pub enum EditKind {
     PhoneticSub,
     Insert,
     Vowel2,
+    Edit2,
+    HyphenInsert,
+    Split,
+    Merge,
     LayoutSwap,
 }
 
@@ -163,17 +167,24 @@ pub fn analyze_word(
 
     let (typed_score, typed_uni_opt, typed_char_lp) = model.score_word(norm, script, cfg.unigram_weight);
     let typed_has_uni = typed_uni_opt.is_some();
-    let typed_is_morph = model.is_morph_word(norm);
+    let typed_is_morph = script == Script::Cyrillic && model.is_morph_word(norm);
     // In Russian, no valid word starts with `ь` or `ъ` — catches corpus-leaked typos like `ьы` (`ты`).
     let invalid_ru_start = script == Script::Cyrillic && matches!(norm[0], 'ь' | 'ъ');
-    let typed_known = (typed_has_uni || typed_is_morph) && !invalid_ru_start;
+    let typed_known = (typed_has_uni || (typed_is_morph && (typed_char_lp / len as f32) >= -5.2)) && !invalid_ru_start;
 
     // Collect duplicate letter slots with suspiciously short hardware gap.
+    // Compare true lowercase letters (WITHOUT folding `ё -> е`) so `неё` / `её` are never treated as chatter!
+    let mut lower_buf = [0 as char; MAX_WORD];
+    for i in 0..len {
+        lower_buf[i] = chars[i].to_lowercase().next().unwrap_or(chars[i]);
+    }
+    let lower = &lower_buf[..len];
+
     let mut suspect_idx = [0u8; 16];
     let mut suspect_gap = [0u32; 16];
     let mut suspect_len = 0usize;
     for i in 1..len {
-        if norm[i] == norm[i - 1] {
+        if lower[i] == lower[i - 1] {
             let g = char_gaps_ms.get(i).copied().unwrap_or(999);
             if g < cfg.chatter_suspect_ms && suspect_len < suspect_idx.len() {
                 suspect_idx[suspect_len] = i as u8;
@@ -225,7 +236,7 @@ pub fn analyze_word(
 
     // Expressive elongation guard (`даааа`, `привееет`, `блииин`, `еблааан`, `лооол`):
     // 3+ identical letters stay untouched unless a gap is genuinely hardware-bounce fast (< 62ms).
-    if has_long_run_without_chatter(norm, char_gaps_ms) {
+    if has_long_run_without_chatter(lower, char_gaps_ms) {
         return AnalysisResult {
             typed_score,
             typed_known,
@@ -349,7 +360,7 @@ pub fn analyze_word(
                     return;
                 }
             }
-            EditKind::LayoutSwap => return,
+            EditKind::LayoutSwap | EditKind::Edit2 | EditKind::HyphenInsert | EditKind::Split | EditKind::Merge => return,
         }
 
         // Apply channel_prior before comparing against the acceptance threshold.
@@ -368,7 +379,7 @@ pub fn analyze_word(
             EditKind::PhoneticSub => cfg.min_gain_phonetic,
             EditKind::Insert => cfg.min_gain_insert,
             EditKind::Vowel2 => cfg.min_gain_vowel2,
-            EditKind::LayoutSwap => 8.0,
+            EditKind::Edit2 | EditKind::HyphenInsert | EditKind::Split | EditKind::Merge | EditKind::LayoutSwap => 8.0,
         };
         let threshold = if is_short && len > 2 && !matches!(kind, EditKind::DoubleCollapse | EditKind::MultiCollapse) {
             base_threshold + 2.5
@@ -425,9 +436,9 @@ pub fn analyze_word(
 
     let mut tmp = [0 as char; MAX_WORD];
 
-    // 1. Single double-letter collapse (always active for chatter & doubles)
+    // 1. Single double-letter collapse (always active for chatter & doubles; skips `её` / `неё`!)
     for i in 1..len {
-        if norm[i] == norm[i - 1] {
+        if lower[i] == lower[i - 1] {
             let gap = char_gaps_ms.get(i).copied().unwrap_or(999);
             let bonus = timing.timing_bonus_nats(gap, cfg.chatter_suspect_ms);
             tmp[..i].copy_from_slice(&norm[..i]);
@@ -490,7 +501,7 @@ pub fn analyze_word(
         let mut i = 0;
         while i < len {
             let mut j = i + 1;
-            while j < len && norm[j] == norm[i] {
+            while j < len && lower[j] == lower[i] {
                 j += 1;
             }
             if j - i >= 3 {
@@ -739,7 +750,7 @@ fn has_long_run_without_chatter(norm: &[char], char_gaps_ms: &[u32]) -> bool {
 
 /// Structural detector for laughter / alternating key-mash bursts (ZERO hardcoded words):
 /// - `ахах`, `ахаха`, `ахахха`, `ахпхпх`, `ахваыхах`, `ываываыв`, `хдхдхд`, `hahaha`, `lololo`.
-fn is_expressive_mash(norm: &[char]) -> bool {
+pub(crate) fn is_expressive_mash(norm: &[char]) -> bool {
     let n = norm.len();
     if n < 4 {
         return false;
@@ -764,13 +775,14 @@ fn is_expressive_mash(norm: &[char]) -> bool {
             uniq_cnt += 1;
         }
     }
-    // Only 2 distinct letters alternating over >= 4 chars (`ахах`, `хахаха`, `хдхд`, `lolo`).
-    if uniq_cnt <= 2 && n >= 4 {
+    // Only 2 distinct letters alternating over >= 4 chars (`ахах`, `хахаха`, `хдхд`, `lolo`),
+    // without blocking 4-char double-bounce typos like `иили` (`или`), `aall` (`all`), `ssee` (`see`).
+    if uniq_cnt <= 2 && (n >= 5 || (n == 4 && norm[0] == norm[2] && norm[1] == norm[3])) {
         return true;
     }
-    // Low entropy burst (e.g. `ахахха`, `ахпхпх`, `ываываыв`, `ахахах`): <= 3 distinct chars over >= 5 chars
-    // with repeating non-adjacent characters.
-    if uniq_cnt <= 3 && n >= 5 {
+    // Low entropy burst (e.g. `ахахха`, `ахпхпх`, `ываываыв`, `ахахах`): <= 3 distinct chars over >= 6 chars
+    // with repeating non-adjacent characters (len >= 6 avoids blocking 5-char words like `чтото`, `ктото`).
+    if uniq_cnt <= 3 && n >= 6 {
         let mut alt_hits = 0usize;
         for i in 2..n {
             if norm[i] == norm[i - 2] || (i >= 3 && norm[i] == norm[i - 3]) {
@@ -911,7 +923,7 @@ fn is_punctuated_latin_phrase(chars: &[char], model: &LanguageModel) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_layout_swap(
+pub(crate) fn try_layout_swap(
     original: &str,
     chars: &[char],
     typed_score: f32,
@@ -979,9 +991,18 @@ fn try_layout_swap(
         (_, false) => -16.5,
     };
 
+    let bad_ru_edges = target_script == Script::Cyrillic
+        && (matches!(mapped_norm[0], 'ь' | 'ъ') || mapped_norm[mlen - 1] == 'ъ');
+    let cand_per_ch = cand_char_lp / mlen as f32;
     let mut accepted = match cand_uni_opt {
         Some(lp) => lp >= min_uni,
-        None => is_morph && ((has_layout_punct && mlen >= 5) || (!has_layout_punct && mlen >= 6 && typed_score < -25.0)),
+        None => {
+            is_morph
+                && !bad_ru_edges
+                && cand_per_ch >= -5.5
+                && ((has_layout_punct && mlen >= 5 && !is_punctuated_latin_phrase(chars, model))
+                    || (!has_layout_punct && mlen >= 6 && typed_score < -25.0))
+        }
     };
 
     // Personal self-learned slang/names from `user_state.bin` (hashed only, zero plaintext).
@@ -1020,7 +1041,7 @@ fn try_layout_swap(
                     let delta_per_ch = cand_per_ch - raw_per_ch;
                     let ok = match target_script {
                         Script::Cyrillic => mlen >= 6 && raw_per_ch <= -7.5 && cand_per_ch >= -5.5 && delta_per_ch >= 2.8,
-                        Script::Latin => mlen >= 5 && raw_per_ch <= -7.0 && cand_per_ch >= -4.8 && delta_per_ch >= 2.8,
+                        Script::Latin => mlen >= 5 && raw_per_ch <= -7.0 && cand_per_ch >= -4.8 && delta_per_ch >= 2.7,
                         Script::Other => false,
                     };
                     if ok {

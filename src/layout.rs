@@ -44,6 +44,27 @@ pub fn detect_script(chars: &[char]) -> Script {
     }
 }
 
+/// True for well-formed single-hyphen Russian words (`что-то`, `кто-то`, `из-за`, `по-прежнему`).
+#[inline]
+pub fn is_valid_hyphenated_cyrillic(chars: &[char]) -> bool {
+    let n = chars.len();
+    if !(4..=28).contains(&n) || chars[0] == '-' || chars[n - 1] == '-' {
+        return false;
+    }
+    let mut hyph = 0usize;
+    for &c in chars {
+        if c == '-' {
+            hyph += 1;
+            if hyph > 1 {
+                return false;
+            }
+        } else if classify_char(c) != Script::Cyrillic {
+            return false;
+        }
+    }
+    hyph == 1
+}
+
 fn phys_pos_qwerty(c: char) -> Option<(f32, f32)> {
     let (r, col): (f32, f32) = match c.to_ascii_lowercase() {
         'q' => (0.0, 0.0), 'w' => (0.0, 1.0), 'e' => (0.0, 2.0), 'r' => (0.0, 3.0), 't' => (0.0, 4.0),

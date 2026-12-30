@@ -11,7 +11,8 @@
 
 use crate::adaptive::{write_bytes_atomic, KeyTimingTracker, UserProfile};
 use crate::config::Config;
-use crate::engine::{analyze_word, map_preceding_short_for_layout, EditKind};
+use crate::engine::{map_preceding_short_for_layout, EditKind};
+use crate::smart_ctx::{analyze_lookback_ctx, analyze_word_ctx, NormContext};
 use crate::hash::mix64;
 use crate::install::{self, wide};
 use crate::layout::{
@@ -155,6 +156,10 @@ struct LiveWord {
     /// Up to 2 preceding 1-2 char tokens separated by `Space` in the same window,
     /// used for retroactive layout swap (`z t,fk` -> `я ебал`, `z yt pyf.` -> `я не знаю`).
     prev_shorts: Vec<String>,
+    /// Up to 5 recent clean/fixed words (normalized) in the same window for contextual S3 + look-back.
+    prev_ctx_norm: Vec<Vec<char>>,
+    /// Immediate preceding word raw text when separated by a single Space and NOT yet corrected.
+    prev_for_lb: Option<String>,
 }
 
 struct UndoRecord {
@@ -179,6 +184,8 @@ impl LiveWord {
             last_hwnd: 0,
             last_fix: None,
             prev_shorts: Vec::with_capacity(2),
+            prev_ctx_norm: Vec::with_capacity(14),
+            prev_for_lb: None,
         }
     }
 
@@ -195,6 +202,19 @@ impl LiveWord {
         self.clear_word();
         self.last_fix = None;
         self.prev_shorts.clear();
+        self.prev_ctx_norm.clear();
+        self.prev_for_lb = None;
+    }
+
+    fn push_ctx_word(&mut self, word: &str) {
+        let norm: Vec<char> = word.chars().map(normalize_char).collect();
+        if norm.is_empty() || norm.len() > 28 {
+            return;
+        }
+        if self.prev_ctx_norm.len() >= 13 {
+            self.prev_ctx_norm.remove(0);
+        }
+        self.prev_ctx_norm.push(norm);
     }
 }
 
@@ -650,7 +670,7 @@ unsafe fn switch_window_layout(fg_hwnd: HWND, target: Script) -> Option<isize> {
 
 fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode: bool, ev_time_ms: u32) -> bool {
     let hval = hwnd as isize;
-    let (original, vks, gaps, dirty, had_overlap, mut max_hold_ms) = {
+    let (original, vks, gaps, dirty, had_overlap, mut max_hold_ms, prev_ctx_snap, prev_for_lb) = {
         let Ok(mut w) = app.word.lock() else { return false };
         if w.last_hwnd != hval || w.chars.is_empty() {
             // Clear `last_fix` too so a second Space/Enter followed by Backspace
@@ -665,14 +685,18 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
         let dirty = w.dirty;
         let overlap = w.had_overlap;
         let max_h = w.max_hold_ms;
+        let ctx_s = w.prev_ctx_norm.clone();
+        let lb_s = w.prev_for_lb.take();
         w.clear_word();
-        (orig, vks, gaps, dirty, overlap, max_h)
+        (orig, vks, gaps, dirty, overlap, max_h, ctx_s, lb_s)
     };
 
     if dirty {
         if let Ok(mut w) = app.word.lock() {
             w.last_fix = None;
             w.prev_shorts.clear();
+            w.prev_for_lb = None;
+            w.prev_ctx_norm.clear();
         }
         return false;
     }
@@ -696,6 +720,7 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
     if matches!(delim, Delim::Char('.')) && original.chars().all(|c| c.is_ascii_alphabetic()) {
         if let Ok(mut w) = app.word.lock() {
             w.prev_shorts.clear();
+            w.prev_for_lb = None;
         }
         return false;
     }
@@ -705,9 +730,11 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
         Err(_) => return false,
     };
 
-    let result = {
+    let (result, _used_nn) = {
         let Ok(user) = app.user.lock() else { return false };
-        analyze_word(&original, &gaps, &cfg_snapshot, &app.model, &user, &app.timing)
+        let slices: Vec<&[char]> = prev_ctx_snap.iter().map(|v| v.as_slice()).collect();
+        let ctx = NormContext::from_left_slices(&slices, slices.len() < 12, None, false);
+        analyze_word_ctx(&original, &gaps, ctx, &cfg_snapshot, &app.model, &user, &app.timing)
     };
 
     if let Some(corr) = result.correction {
@@ -805,6 +832,18 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
             None
         };
 
+        // Track corrected word(s) in live context (supports multi-word Split!); reset look-back chain after immediate fix.
+        if let Ok(mut w) = app.word.lock() {
+            if matches!(delim, Delim::Return | Delim::Char('.' | '!' | '?')) {
+                w.prev_ctx_norm.clear();
+            } else {
+                for part in combined_fixed.split_whitespace() {
+                    w.push_ctx_word(part);
+                }
+            }
+            w.prev_for_lb = None;
+        }
+
         // Skip recording Undo on Enter because chat apps have already sent the message.
         if cfg_snapshot.undo_enabled && !matches!(delim, Delim::Return) {
             let protect_word = corr
@@ -828,6 +867,84 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
         }
 
         return true;
+    }
+
+    // Retroactive look-back check on the immediately preceding word using `original` as right context
+    // (`я е знаю` -> `я не знаю`, `мне нравиться очень` -> `мне нравится очень`, `в течении года` -> `в течение года`).
+    if !game_chat_mode && !matches!(delim, Delim::Return) && app.model.lookback_view().is_some() {
+        if let Some(ref prev_orig) = prev_for_lb {
+            let right_norm: Vec<char> = original.chars().map(normalize_char).collect();
+            // `prev_ctx_snap` ends with `prev_orig`; tokens before it are `left`.
+            let before_len = prev_ctx_snap.len().saturating_sub(1);
+            let before: Vec<&[char]> = prev_ctx_snap[..before_len].iter().map(|v| v.as_slice()).collect();
+            let lb_ctx = NormContext::from_left_slices(&before, before.len() < 12, Some(right_norm.as_slice()), false);
+            let lb_corr = {
+                let Ok(user) = app.user.lock() else { return false };
+                analyze_lookback_ctx(prev_orig, lb_ctx, &cfg_snapshot, &app.model, &user, &app.timing)
+            };
+            if let Some(corr) = lb_corr {
+                let bs = prev_orig.chars().count() + 1 + original.chars().count();
+                let combined_orig = format!("{prev_orig} {original}");
+                let is_merge = corr.kind == EditKind::Merge;
+                let combined_fixed = if is_merge {
+                    corr.fixed.clone()
+                } else {
+                    format!("{} {original}", corr.fixed)
+                };
+                if send_replace_sync(bs, &combined_fixed, &delim) {
+                    app.total_typos_fixed.fetch_add(1, Ordering::Relaxed);
+                    if app.debug_log.load(Ordering::Relaxed) {
+                        eprintln!(
+                            "[smart-t9] LOOKBACK '{}' -> '{}' ({:?}, logit={:.2})",
+                            combined_orig, combined_fixed, corr.kind, corr.posterior_gain
+                        );
+                    }
+                    if let Ok(mut w) = app.word.lock() {
+                        if matches!(delim, Delim::Char('.' | '!' | '?')) {
+                            w.prev_ctx_norm.clear();
+                            w.prev_for_lb = None;
+                        } else if is_merge {
+                            if let Some(last) = w.prev_ctx_norm.last_mut() {
+                                *last = corr.fixed.chars().map(normalize_char).collect();
+                            }
+                            w.prev_for_lb = None;
+                        } else {
+                            if let Some(last) = w.prev_ctx_norm.last_mut() {
+                                *last = corr.fixed.chars().map(normalize_char).collect();
+                            }
+                            w.push_ctx_word(&original);
+                            w.prev_for_lb = if matches!(delim, Delim::Space) { Some(original.clone()) } else { None };
+                        }
+                        if cfg_snapshot.undo_enabled {
+                            w.last_fix = Some(UndoRecord {
+                                original: combined_orig,
+                                protect_word: prev_orig.clone(),
+                                fixed: combined_fixed,
+                                delim: delim.clone(),
+                                hwnd: hval,
+                                removed_vks_gaps: Vec::new(),
+                                revert_hkl: None,
+                            });
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Update rolling sentence context (cleared on Return/sentence end).
+    if let Ok(mut w) = app.word.lock() {
+        if matches!(delim, Delim::Return | Delim::Char('.' | '!' | '?')) {
+            w.prev_ctx_norm.clear();
+            w.prev_for_lb = None;
+        } else if matches!(delim, Delim::Space) {
+            w.push_ctx_word(&original);
+            w.prev_for_lb = Some(original.clone());
+        } else {
+            w.push_ctx_word(&original);
+            w.prev_for_lb = None;
+        }
     }
 
     // Buffer 1-2 char alphabetic tokens before `Space` for retroactive layout swap (`z t,fk` -> `я ебал`).
@@ -988,11 +1105,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if w.chars.is_empty() && w.last_fix.is_some() {
                 let u = w.last_fix.take();
                 w.prev_shorts.clear();
+                w.prev_for_lb = None;
                 if u.as_ref().is_some_and(|rec| rec.hwnd == hval) { u } else { None }
             } else {
                 w.last_fix = None;
                 if w.chars.is_empty() {
                     w.prev_shorts.clear();
+                    w.prev_for_lb = None;
+                    w.prev_ctx_norm.clear();
                 }
                 w.chars.pop();
                 w.vks.pop();
@@ -1061,6 +1181,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if let Ok(mut w) = app.word.lock() {
             w.last_fix = None;
             w.prev_shorts.clear();
+            w.prev_for_lb = None;
             if !w.chars.is_empty() {
                 w.dirty = true;
             }
@@ -1111,6 +1232,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         } else if let Ok(mut w) = app.word.lock() {
             w.last_fix = None;
             w.prev_shorts.clear();
+            w.prev_for_lb = None;
             w.dirty = true;
         }
     }
