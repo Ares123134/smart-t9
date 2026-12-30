@@ -32,7 +32,7 @@ pub struct UpdateInfo {
     pub version: String,
     pub tag: String,
     pub download_url: String,
-    pub expected_sha256: Option<String>,
+    pub expected_sha256: String,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -229,26 +229,93 @@ fn json_find_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn extract_exe_download_url(json: &str) -> Option<String> {
-    // Prefer the exact `smart-t9.exe` browser_download_url inside the release assets JSON.
-    let marker = "\"browser_download_url\"";
-    let mut pos = 0usize;
-    while let Some(rel) = json[pos..].find(marker) {
-        let idx = pos + rel + marker.len();
-        let rest = json[idx..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            if let Some(after_q) = after_colon.trim_start().strip_prefix('"') {
-                if let Some(end_q) = after_q.find('"') {
-                    let url = after_q[..end_q].replace("\\/", "/");
+pub fn is_allowed_download_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "github.com" || h.ends_with(".githubusercontent.com")
+}
+
+/// Extract `(download_url, optional sha256 digest)` specifically from the `smart-t9.exe` JSON asset object.
+pub fn parse_exe_asset(json: &str) -> Option<(String, Option<String>)> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut end = None;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else if b == b'"' {
+                    in_str = true;
+                } else if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(j + 1);
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if let Some(e) = end {
+                let obj = &json[start..e];
+                if let Some(url) = json_find_string(obj, "browser_download_url") {
                     if url.starts_with("https://") && url.to_ascii_lowercase().ends_with("/smart-t9.exe") {
-                        return Some(url);
+                        let valid_host = split_https_url(&url)
+                            .map(|(h, _)| is_allowed_download_host(h))
+                            .unwrap_or(false);
+                        if valid_host {
+                            let digest = json_find_string(obj, "digest").and_then(|d| {
+                                let hex = d.strip_prefix("sha256:").or_else(|| d.strip_prefix("SHA256:")).unwrap_or(&d);
+                                let clean = hex.trim();
+                                if clean.len() == 64 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+                                    Some(clean.to_ascii_lowercase())
+                                } else {
+                                    None
+                                }
+                            });
+                            return Some((url, digest));
+                        }
                     }
                 }
             }
         }
-        pos = idx;
+        i += 1;
     }
     None
+}
+
+/// Build verified `UpdateInfo` from a GitHub Releases API JSON payload (fail-closed without SHA-256!).
+pub fn parse_release_json(json: &str, current_version: &str) -> Result<Option<UpdateInfo>, String> {
+    let tag = json_find_string(json, "tag_name").ok_or_else(|| "missing tag_name".to_string())?;
+    if !is_newer_version(&tag, current_version) {
+        return Ok(None);
+    }
+    let (download_url, asset_digest) =
+        parse_exe_asset(json).ok_or_else(|| "missing verified smart-t9.exe asset".to_string())?;
+    let body = json_find_string(json, "body").unwrap_or_default();
+    let expected_sha256 = asset_digest
+        .or_else(|| extract_sha256_for_exe(&body))
+        .ok_or_else(|| "missing SHA-256 checksum for smart-t9.exe".to_string())?;
+    let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    Ok(Some(UpdateInfo {
+        version,
+        tag,
+        download_url,
+        expected_sha256,
+    }))
 }
 
 fn extract_sha256_for_exe(body: &str) -> Option<String> {
@@ -269,33 +336,25 @@ fn extract_sha256_for_exe(body: &str) -> Option<String> {
 pub fn check_latest_release() -> Result<Option<UpdateInfo>, String> {
     let raw = http_get_https(API_HOST, API_PATH, "application/vnd.github+json", 256 * 1024)?;
     let json = String::from_utf8(raw).map_err(|_| "invalid UTF-8 from GitHub API".to_string())?;
-    let tag = json_find_string(&json, "tag_name").ok_or_else(|| "missing tag_name".to_string())?;
-    if !is_newer_version(&tag, CURRENT_VERSION) {
-        return Ok(None);
-    }
-    let download_url = extract_exe_download_url(&json).ok_or_else(|| "missing smart-t9.exe asset".to_string())?;
-    let body = json_find_string(&json, "body").unwrap_or_default();
-    let expected_sha256 = extract_sha256_for_exe(&body);
-    let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
-    Ok(Some(UpdateInfo {
-        version,
-        tag,
-        download_url,
-        expected_sha256,
-    }))
+    parse_release_json(&json, CURRENT_VERSION)
 }
 
 pub fn download_and_launch_update(info: &UpdateInfo) -> Result<PathBuf, String> {
     let (host, path) = split_https_url(&info.download_url).ok_or_else(|| "invalid HTTPS download URL".to_string())?;
+    if !is_allowed_download_host(host) {
+        return Err("disallowed download host".into());
+    }
+    if info.expected_sha256.len() != 64 || !info.expected_sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid expected SHA-256 checksum".into());
+    }
     let bytes = http_get_https(host, path, "application/octet-stream", 32 * 1024 * 1024)?;
     if bytes.len() < 512 * 1024 || &bytes[0..2] != b"MZ" {
         return Err("downloaded file is not a valid Windows executable".into());
     }
-    if let Some(expected) = &info.expected_sha256 {
-        let actual = sha256_hex(&bytes);
-        if &actual != expected {
-            return Err("SHA-256 checksum mismatch".into());
-        }
+    // Fail-closed SHA-256 verification: never execute an unverified update binary.
+    let actual = sha256_hex(&bytes);
+    if !actual.eq_ignore_ascii_case(&info.expected_sha256) {
+        return Err("SHA-256 checksum mismatch".into());
     }
 
     let safe_ver: String = info

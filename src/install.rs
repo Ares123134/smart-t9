@@ -212,12 +212,12 @@ fn schedule_folder_delete(dir: &Path) {
         .spawn();
 }
 
-pub fn uninstall_from_tray(hwnd: HWND) {
+pub fn uninstall_from_tray(hwnd: HWND) -> bool {
     let wt = wide("smart-t9 — удаление");
     let wm = wide("Удалить smart-t9 с компьютера и убрать из автозагрузки?");
     let ans = unsafe { MessageBoxW(null_mut(), wm.as_ptr(), wt.as_ptr(), MB_YESNO | MB_ICONQUESTION) };
     if ans != IDYES {
-        return;
+        return false;
     }
     let _ = set_autostart(false, &installed_exe_path());
     if is_running_from_install_dir() {
@@ -226,4 +226,5 @@ pub fn uninstall_from_tray(hwnd: HWND) {
     unsafe {
         DestroyWindow(hwnd);
     }
+    true
 }

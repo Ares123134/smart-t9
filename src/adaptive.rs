@@ -73,6 +73,9 @@ pub struct KeyTimingTracker {
     recent_vks: [AtomicU32; 4],
     recent_times_ms: [AtomicU32; 4],
     recent_pos: AtomicU32,
+    /// Tracks rare-key healing across active global typing (prevents permanently stuck `ё`/`ф`).
+    recent_bounce_seen: [AtomicBool; NUM_VKS],
+    global_heal_taps: AtomicU32,
     dirty: AtomicBool,
 
     pub total_blocked: AtomicU64,
@@ -105,6 +108,8 @@ impl KeyTimingTracker {
             recent_vks: std::array::from_fn(|_| AtomicU32::new(0)),
             recent_times_ms: std::array::from_fn(|_| AtomicU32::new(0)),
             recent_pos: AtomicU32::new(0),
+            recent_bounce_seen: std::array::from_fn(|_| AtomicBool::new(false)),
+            global_heal_taps: AtomicU32::new(0),
             dirty: AtomicBool::new(false),
             total_blocked: AtomicU64::new(0),
             total_false_block_backoffs: AtomicU64::new(0),
@@ -214,9 +219,17 @@ impl KeyTimingTracker {
             }
             if gap_ms < 60 {
                 self.short_bounces[i].fetch_add(1, Ordering::Relaxed);
+                self.recent_bounce_seen[i].store(true, Ordering::Relaxed);
                 self.recompute_key_threshold(i);
             } else if gap_ms >= 95 {
                 self.normal_taps[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if allow_block {
+            let gt = self.global_heal_taps.fetch_add(1, Ordering::Relaxed) + 1;
+            if gt >= 2_048 {
+                self.global_heal_taps.store(0, Ordering::Relaxed);
+                self.periodic_heal_rare_keys();
             }
         }
 
@@ -228,6 +241,7 @@ impl KeyTimingTracker {
         // Only hard-block TRUE consecutive same-key bounces outside alternating spam bursts.
         if allow_block && is_consecutive && !is_alternating_burst && (gap_ms < thresh_ms || quick_spike) {
             self.blocked_count[i].fetch_add(1, Ordering::Relaxed);
+            self.recent_bounce_seen[i].store(true, Ordering::Relaxed);
             self.total_blocked.fetch_add(1, Ordering::Relaxed);
             self.last_blocked_ms[i].store(ev_time_ms, Ordering::Relaxed);
             self.last_blocked_gap_ms[i].store(gap_ms, Ordering::Relaxed);
@@ -324,6 +338,34 @@ impl KeyTimingTracker {
         if (s >> 1) == 0 && cur > init {
             self.block_gap_ms[i].store((cur - 1).max(init), Ordering::Relaxed);
             self.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Gently lowers stale raised thresholds on rare keys (like `ё` or `ф`) during active
+    /// global typing when no recent bounces were seen — prevents permanently stuck thresholds.
+    pub fn periodic_heal_rare_keys(&self) {
+        let init = self.initial_block_ms.load(Ordering::Relaxed);
+        for i in 0..NUM_VKS {
+            let cur = self.block_gap_ms[i].load(Ordering::Relaxed);
+            if cur <= init {
+                self.recent_bounce_seen[i].store(false, Ordering::Relaxed);
+                continue;
+            }
+            if self.recent_bounce_seen[i].swap(false, Ordering::Relaxed) {
+                continue;
+            }
+            let s = self.short_bounces[i].load(Ordering::Relaxed) >> 1;
+            let n = self.normal_taps[i].load(Ordering::Relaxed) >> 1;
+            self.short_bounces[i].store(s, Ordering::Relaxed);
+            self.normal_taps[i].store(n, Ordering::Relaxed);
+            for b in 0..HIST_BINS {
+                let v = self.bins[i][b].load(Ordering::Relaxed);
+                self.bins[i][b].store(v >> 1, Ordering::Relaxed);
+            }
+            if s == 0 {
+                self.block_gap_ms[i].store((cur - 1).max(init), Ordering::Relaxed);
+                self.dirty.store(true, Ordering::Relaxed);
+            }
         }
     }
 

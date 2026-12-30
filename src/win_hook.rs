@@ -161,6 +161,7 @@ struct AppState {
     enabled: AtomicBool,
     autocorrect: AtomicBool,
     hard_block: AtomicBool,
+    chatter_block_space: AtomicBool,
     fullscreen_bypass: AtomicBool,
     smart_game_chat: AtomicBool,
     check_updates: AtomicBool,
@@ -502,8 +503,8 @@ fn make_unicode_input(code_unit: u16, key_up: bool) -> INPUT {
 }
 
 /// Synchronous atomic `SendInput` batch tagged with `OUR_EXTRA_INFO` so injected keys
-/// are ordered strictly ahead of the next physical keystroke (fixes v1 race condition!).
-fn send_replace_sync(backspaces: usize, text: &str, delim: &Delim) {
+/// are ordered strictly ahead of the next physical keystroke (returns `true` only if all events were accepted).
+fn send_replace_sync(backspaces: usize, text: &str, delim: &Delim) -> bool {
     let mut inputs: Vec<INPUT> = Vec::with_capacity((backspaces + text.len() + 2) * 2);
     for _ in 0..backspaces {
         inputs.push(make_vk_input(VK_BACK, false));
@@ -530,11 +531,12 @@ fn send_replace_sync(backspaces: usize, text: &str, delim: &Delim) {
             }
         }
     }
-    if !inputs.is_empty() {
-        unsafe {
-            SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
-        }
+    if inputs.is_empty() {
+        return true;
     }
+    let expected = inputs.len() as u32;
+    let sent = unsafe { SendInput(expected, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+    sent == expected
 }
 
 fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode: bool, ev_time_ms: u32) -> bool {
@@ -542,7 +544,9 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
     let (original, vks, gaps, dirty, had_overlap, mut max_hold_ms) = {
         let Ok(mut w) = app.word.lock() else { return false };
         if w.last_hwnd != hval || w.chars.is_empty() {
-            w.clear_word();
+            // Clear `last_fix` too so a second Space/Enter followed by Backspace
+            // never reverts the already-accepted correction!
+            w.clear_all();
             w.last_hwnd = hval;
             return false;
         }
@@ -557,6 +561,9 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
     };
 
     if dirty {
+        if let Ok(mut w) = app.word.lock() {
+            w.last_fix = None;
+        }
         return false;
     }
 
@@ -596,6 +603,19 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
                 return false;
             }
         }
+        let bs = corr.original.chars().count();
+        let fixed_text = corr.fixed.clone();
+        let ok = send_replace_sync(bs, &fixed_text, &delim);
+        if !ok {
+            if let Ok(mut w) = app.word.lock() {
+                w.last_fix = None;
+            }
+            if app.debug_log.load(Ordering::Relaxed) {
+                eprintln!("[smart-t9] SendInput incomplete/blocked (UIPI or game filter) for '{}' -> '{}'", corr.original, corr.fixed);
+            }
+            return false;
+        }
+
         let is_collapse = matches!(corr.kind, EditKind::DoubleCollapse | EditKind::MultiCollapse);
         if is_collapse {
             app.total_chatter_collapses.fetch_add(1, Ordering::Relaxed);
@@ -618,9 +638,6 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
             );
         }
 
-        let bs = corr.original.chars().count();
-        let fixed_text = corr.fixed.clone();
-
         // CRITICAL v2 FIX: NEVER record Undo on Enter (in chat apps the message is already sent!).
         if cfg_snapshot.undo_enabled && !matches!(delim, Delim::Return) {
             if let Ok(mut w) = app.word.lock() {
@@ -636,7 +653,6 @@ fn handle_word_boundary(app: &AppState, hwnd: HWND, delim: Delim, game_chat_mode
             w.last_fix = None;
         }
 
-        send_replace_sync(bs, &fixed_text, &delim);
         return true;
     }
 
@@ -796,13 +812,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 eprintln!("[smart-t9] UNDO '{}' -> '{}' (protected)", u.fixed, u.original);
             }
             let bs = u.fixed.chars().count() + 1;
-            send_replace_sync(bs, &u.original, &u.delim);
+            if !send_replace_sync(bs, &u.original, &u.delim) {
+                return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
+            }
             return 1;
         }
         return CallNextHookEx(KB_HOOK.load(Ordering::Relaxed) as HHOOK, code, wparam, lparam);
     }
 
-    let space_allowed = app.config.lock().map(|c| c.chatter_block_space).unwrap_or(false);
+    let space_allowed = app.chatter_block_space.load(Ordering::Relaxed);
     // Never hard-block movement/gameplay keys while inside fullscreen game-chat gate.
     let allow_block = !game_chat_mode
         && app.hard_block.load(Ordering::Relaxed)
@@ -1290,9 +1308,11 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
             app.enabled.store(new_cfg.enabled, Ordering::Relaxed);
             app.autocorrect.store(new_cfg.autocorrect_typos, Ordering::Relaxed);
             app.hard_block.store(new_cfg.chatter_hard_block, Ordering::Relaxed);
+            app.chatter_block_space.store(new_cfg.chatter_block_space, Ordering::Relaxed);
             app.fullscreen_bypass.store(new_cfg.fullscreen_bypass, Ordering::Relaxed);
             app.smart_game_chat.store(new_cfg.smart_game_chat, Ordering::Relaxed);
             app.check_updates.store(new_cfg.check_updates, Ordering::Relaxed);
+            app.debug_log.store(new_cfg.debug_log, Ordering::Relaxed);
             app.timing.update_bounds(new_cfg.chatter_initial_ms, new_cfg.chatter_max_block_ms);
             if let Ok(mut c) = app.config.lock() {
                 *c = new_cfg;
@@ -1313,8 +1333,9 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
             let _ = install::set_autostart(next, &target);
         }
         ID_UNINSTALL => {
-            app.running.store(false, Ordering::Relaxed);
-            install::uninstall_from_tray(hwnd);
+            if install::uninstall_from_tray(hwnd) {
+                app.running.store(false, Ordering::Relaxed);
+            }
         }
         ID_EXIT => {
             let _ = app.saver_tx.send(SaverMsg::FlushNow);
@@ -1412,6 +1433,7 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         enabled: AtomicBool::new(cfg.enabled),
         autocorrect: AtomicBool::new(cfg.autocorrect_typos),
         hard_block: AtomicBool::new(cfg.chatter_hard_block),
+        chatter_block_space: AtomicBool::new(cfg.chatter_block_space),
         fullscreen_bypass: AtomicBool::new(cfg.fullscreen_bypass),
         smart_game_chat: AtomicBool::new(cfg.smart_game_chat),
         check_updates: AtomicBool::new(cfg.check_updates),

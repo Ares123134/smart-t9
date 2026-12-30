@@ -576,15 +576,40 @@ fn cmd_test(args: &[String]) {
         kt_laugh.key_snapshot_sorted().into_iter().map(|k| (k.vk, k.block_ms, k.short_bounces)).collect::<Vec<_>>()
     );
 
-    // F. Updater semver + FIPS 180-4 SHA-256 + Game-Chat Gate checks
-    assert!(smart_t9::updater::is_newer_version("v0.4.0", "0.3.0"));
+    // F. Updater semver + fail-closed asset digest + FIPS 180-4 SHA-256 + Game-Chat Gate + rare-key heal
+    assert!(smart_t9::updater::is_newer_version("v0.4.1", "0.4.0"));
     assert!(smart_t9::updater::is_newer_version("0.10.0", "0.3.9"));
-    assert!(!smart_t9::updater::is_newer_version("v0.4.0", "0.4.0"));
-    assert!(!smart_t9::updater::is_newer_version("v0.2.9", "0.3.0"));
+    assert!(!smart_t9::updater::is_newer_version("v0.4.1", "0.4.1"));
+    assert!(!smart_t9::updater::is_newer_version("v0.2.9", "0.4.0"));
     assert_eq!(
         smart_t9::updater::sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+    let sample_digest = "4dda87e1a3ba681e1389f09a452c78999646063e5217866d1bc7b4d369b052da";
+    let json_with_digest = format!(
+        r#"{{"tag_name":"v9.9.9","body":"notes","assets":[{{"name":"smart-t9.exe","digest":"sha256:{sample_digest}","browser_download_url":"https://github.com/AresW-dev/smart-t9/releases/download/v9.9.9/smart-t9.exe"}}]}}"#
+    );
+    let parsed_ok = smart_t9::updater::parse_release_json(&json_with_digest, "0.4.1")
+        .expect("asset digest must parse")
+        .expect("newer version expected");
+    assert_eq!(parsed_ok.expected_sha256, sample_digest);
+
+    let json_no_hash = r#"{"tag_name":"v9.9.9","body":"no hash here","assets":[{"name":"smart-t9.exe","browser_download_url":"https://github.com/AresW-dev/smart-t9/releases/download/v9.9.9/smart-t9.exe"}]}"#;
+    assert!(smart_t9::updater::parse_release_json(json_no_hash, "0.4.1").is_err(), "updater MUST fail-closed without SHA-256");
+
+    let json_bad_host = format!(
+        r#"{{"tag_name":"v9.9.9","body":"","assets":[{{"name":"smart-t9.exe","digest":"sha256:{sample_digest}","browser_download_url":"https://evil.example/smart-t9.exe"}}]}}"#
+    );
+    assert!(smart_t9::updater::parse_release_json(&json_bad_host, "0.4.1").is_err(), "updater MUST reject non-GitHub hosts");
+
+    // Rare-key periodic heal check (using kt_reloaded where key 'T' has raised threshold > 26ms).
+    let pre_heal = kt_reloaded.key_snapshot_sorted().into_iter().find(|k| k.vk == b'T').unwrap().block_ms;
+    for _ in 0..8 {
+        kt_reloaded.periodic_heal_rare_keys();
+    }
+    let post_heal = kt_reloaded.key_snapshot_sorted().into_iter().find(|k| k.vk == b'T').unwrap().block_ms;
+    assert!(post_heal < pre_heal, "stale raised key must heal down ({pre_heal} -> {post_heal})");
+
     assert!(!win_hook::game_chat_allows(false, false, false, false, 80, 15.0)); // hidden cursor = 3D camera
     assert!(!win_hook::game_chat_allows(true, true, true, false, 80, 15.0));   // locked clip = 3D camera
     assert!(!win_hook::game_chat_allows(true, false, false, true, 80, 15.0));  // W+A overlap
