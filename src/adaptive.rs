@@ -23,7 +23,8 @@ const HIST_BINS: usize = 24; // 5ms per bin => covers 0..120ms
 const DECAY_EVERY_TAPS: u32 = 256;
 
 const KEYS_MAGIC: &[u8; 4] = b"ST9K";
-const KEYS_VERSION: u32 = 1;
+// v2: resets thresholds previously poisoned by alternating laughter/unblocked keys.
+const KEYS_VERSION: u32 = 2;
 
 const USER_MAGIC: &[u8; 4] = b"ST9U";
 const USER_VERSION: u32 = 2;
@@ -68,6 +69,10 @@ pub struct KeyTimingTracker {
     last_any_block_ms: AtomicU32,
     last_any_block_gap_ms: AtomicU32,
     last_pressed_vk: AtomicU32,
+    /// Ring buffer of recent physical keydowns to ignore alternating spam/laughter (`ахахаха`, `а-ха-ха`).
+    recent_vks: [AtomicU32; 4],
+    recent_times_ms: [AtomicU32; 4],
+    recent_pos: AtomicU32,
     dirty: AtomicBool,
 
     pub total_blocked: AtomicU64,
@@ -97,6 +102,9 @@ impl KeyTimingTracker {
             last_any_block_ms: AtomicU32::new(0),
             last_any_block_gap_ms: AtomicU32::new(0),
             last_pressed_vk: AtomicU32::new(0),
+            recent_vks: std::array::from_fn(|_| AtomicU32::new(0)),
+            recent_times_ms: std::array::from_fn(|_| AtomicU32::new(0)),
+            recent_pos: AtomicU32::new(0),
             dirty: AtomicBool::new(false),
             total_blocked: AtomicU64::new(0),
             total_false_block_backoffs: AtomicU64::new(0),
@@ -136,6 +144,27 @@ impl KeyTimingTracker {
 
         let prev_any_vk = self.last_pressed_vk.swap(i as u32, Ordering::Relaxed);
         let prev_down = self.last_keydown_ms[i].swap(ev_time_ms, Ordering::Relaxed);
+        let is_consecutive = prev_any_vk == i as u32;
+
+        // Detect rapid alternating/laughter/mash burst (`ахахаха`, `а-ха-ха-ха`, `ываыва`):
+        // if this VK was pressed 2..=4 keystrokes ago (with other keys in between) within 600ms,
+        // it's intentional alternating typing, NOT a mechanical switch bounce.
+        let pos = self.recent_pos.fetch_add(1, Ordering::Relaxed) as usize;
+        let mut is_alternating_burst = false;
+        if !is_consecutive {
+            for back in 2..=4usize {
+                let slot = pos.wrapping_sub(back) & 3;
+                let rvk = self.recent_vks[slot].load(Ordering::Relaxed);
+                let rt = self.recent_times_ms[slot].load(Ordering::Relaxed);
+                if rvk == (i as u32) && rt != 0 && ev_time_ms.wrapping_sub(rt) < 600 {
+                    is_alternating_burst = true;
+                    break;
+                }
+            }
+        }
+        self.recent_vks[pos & 3].store(i as u32, Ordering::Relaxed);
+        self.recent_times_ms[pos & 3].store(ev_time_ms, Ordering::Relaxed);
+
         if !self.has_keyup[i].load(Ordering::Relaxed) {
             return KeyDownDecision {
                 block: false,
@@ -163,16 +192,17 @@ impl KeyTimingTracker {
         if prev_blocked != 0 {
             let since_block = ev_time_ms.wrapping_sub(prev_blocked);
             let blocked_gap = self.last_blocked_gap_ms[i].load(Ordering::Relaxed);
-            if prev_any_vk == i as u32 && blocked_gap >= 28 && (110..=650).contains(&since_block) {
+            if is_consecutive && blocked_gap >= 28 && (110..=650).contains(&since_block) {
                 self.last_blocked_ms[i].store(0, Ordering::Relaxed);
                 self.relax_key(i, 4, blocked_gap);
-            } else if since_block > 650 || prev_any_vk != i as u32 {
+            } else if since_block > 650 || !is_consecutive {
                 self.last_blocked_ms[i].store(0, Ordering::Relaxed);
             }
         }
 
-        // Update sliding-window histogram for realistic re-press gaps (< 500 ms).
-        if gap_ms < 500 {
+        // Update sliding-window histogram ONLY for blockable consecutive same-key re-presses!
+        // Prevents Space/Enter/Win and alternating bursts (`ахахаха`) from poisoning thresholds.
+        if allow_block && is_consecutive && !is_alternating_burst && gap_ms < 500 {
             let wt = self.window_taps[i].fetch_add(1, Ordering::Relaxed) + 1;
             if wt >= DECAY_EVERY_TAPS {
                 self.window_taps[i].store(0, Ordering::Relaxed);
@@ -195,7 +225,8 @@ impl KeyTimingTracker {
         let hold_ms = prev_up.wrapping_sub(prev_down);
         let quick_spike = prev_down != 0 && hold_ms <= 6 && gap_ms < max_b;
 
-        if allow_block && (gap_ms < thresh_ms || quick_spike) {
+        // Only hard-block TRUE consecutive same-key bounces outside alternating spam bursts.
+        if allow_block && is_consecutive && !is_alternating_burst && (gap_ms < thresh_ms || quick_spike) {
             self.blocked_count[i].fetch_add(1, Ordering::Relaxed);
             self.total_blocked.fetch_add(1, Ordering::Relaxed);
             self.last_blocked_ms[i].store(ev_time_ms, Ordering::Relaxed);
@@ -211,9 +242,12 @@ impl KeyTimingTracker {
             };
         }
 
+        // If this was part of an alternating laughter/mash burst, report a large gap to the LM
+        // so `engine.rs` doesn't penalize fast alternating taps either.
+        let reported_gap = if is_alternating_burst { 999 } else { gap_ms };
         KeyDownDecision {
             block: false,
-            gap_ms: Some(gap_ms),
+            gap_ms: Some(reported_gap),
             is_repeat: false,
         }
     }

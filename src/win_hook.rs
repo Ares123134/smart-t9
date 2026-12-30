@@ -3,13 +3,13 @@
 //! - Marks all synthetic `SendInput` events with `OUR_EXTRA_INFO` magic and dispatches
 //!   compact replacements synchronously inside the suppressed delimiter hook (eliminating
 //!   the v1 cross-thread race where the next physical letter overtook `Backspace`s).
-//! - ZERO `fsync`/disk I/O under hook locks (saver thread writes snapshots off-hook!).
+//! - Zero `fsync`/disk I/O under hook locks (saver thread writes snapshots off-hook!).
 //! - Disables `UndoRecord` on `Enter` (prevents Telegram/Discord double-send bug).
 //! - Auto-bypasses true fullscreen foreground apps/games (ignores `QUNS_BUSY` overlays & other monitors).
 //! - `WH_MOUSE_LL` is OFF by default (zero 8000 Hz gaming mouse stutter); uses lightweight
 //!   `GetAsyncKeyState(VK_LBUTTON/VK_RBUTTON)` transition bit instead.
-//! - Persists both `user_state.bin` (`ST9U` v2), `keys_state.bin` (`ST9K` v1), and tray
-//!   toggles in `config.ini` atomically off-hook.
+//! - Optional anonymous GitHub Releases update checker (zero user data sent, `check_updates = false` disables).
+//! - Persists `user_state.bin` (`ST9U` v2), `keys_state.bin` (`ST9K` v2), and tray toggles atomically off-hook.
 
 use crate::adaptive::{write_bytes_atomic, KeyTimingTracker, UserProfile};
 use crate::config::Config;
@@ -17,6 +17,7 @@ use crate::engine::{analyze_word, EditKind};
 use crate::install;
 use crate::layout::{detect_script, normalize_char, Script};
 use crate::model::LanguageModel;
+use crate::updater::{self, UpdateInfo, CURRENT_VERSION};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -43,19 +44,20 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RBUTTON, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+    NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, LoadImageW, MessageBoxW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-    GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, ICONINFO, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR,
-    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, LoadImageW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowsHookExW, TrackPopupMenu, TranslateMessage,
+    UnhookWindowsHookEx, GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, ICONINFO, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    LR_DEFAULTCOLOR, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -67,9 +69,11 @@ const ID_SHOW_STATS: usize = 1005;
 const ID_OPEN_CONFIG: usize = 1006;
 const ID_RELOAD_CONFIG: usize = 1007;
 const ID_OPEN_DIR: usize = 1008;
+const ID_EXIT: usize = 1009;
 const ID_TOGGLE_AUTOSTART: usize = 1010;
 const ID_UNINSTALL: usize = 1011;
-const ID_EXIT: usize = 1009;
+const ID_CHECK_UPDATES: usize = 1012;
+const ID_APPLY_UPDATE: usize = 1013;
 
 const OUR_EXTRA_INFO: usize = 0x5354_3956_324D_4147; // "ST9V2MAG"
 
@@ -150,12 +154,19 @@ struct AppState {
     autocorrect: AtomicBool,
     hard_block: AtomicBool,
     fullscreen_bypass: AtomicBool,
+    check_updates: AtomicBool,
     debug_log: AtomicBool,
     running: AtomicBool,
 
     /// Cached fullscreen game state refreshed every ~2s on saver thread (0 syscall in hook!).
     is_fullscreen: AtomicBool,
     last_tip_hash: AtomicU32,
+
+    /// Lightweight GitHub Releases update state (never blocks keyboard hook).
+    available_update: Mutex<Option<UpdateInfo>>,
+    last_notified_tag: Mutex<String>,
+    update_checking: AtomicBool,
+    updating: AtomicBool,
 
     total_typos_fixed: AtomicU64,
     total_chatter_collapses: AtomicU64,
@@ -819,12 +830,132 @@ unsafe fn create_tray_icon(active: bool) -> HICON {
     hicon
 }
 
-fn fill_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
-    let encoded: Vec<u16> = text.encode_utf16().take(nid.szTip.len() - 1).collect();
-    nid.szTip.fill(0);
-    for (i, &u) in encoded.iter().enumerate() {
-        nid.szTip[i] = u;
+fn fill_wbuf(dst: &mut [u16], text: &str) {
+    dst.fill(0);
+    if dst.is_empty() {
+        return;
     }
+    for (i, u) in text.encode_utf16().take(dst.len() - 1).enumerate() {
+        dst[i] = u;
+    }
+}
+
+fn show_balloon(app: &AppState, title: &str, text: &str) {
+    let hwnd = app.tray_hwnd.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO;
+        fill_wbuf(&mut nid.szInfoTitle, title);
+        fill_wbuf(&mut nid.szInfo, text);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn trigger_update_check(app: &Arc<AppState>, manual: bool) {
+    if app.update_checking.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    let _ = thread::Builder::new()
+        .name("smart-t9-update-check".into())
+        .spawn(move || {
+            let res = updater::check_latest_release();
+            app.update_checking.store(false, Ordering::SeqCst);
+            match res {
+                Ok(Some(info)) => {
+                    let should_notify = {
+                        let mut last = app.last_notified_tag.lock().unwrap_or_else(|e| e.into_inner());
+                        let is_new = manual || *last != info.tag;
+                        if is_new {
+                            *last = info.tag.clone();
+                        }
+                        is_new
+                    };
+                    let ver = info.version.clone();
+                    if let Ok(mut slot) = app.available_update.lock() {
+                        *slot = Some(info);
+                    }
+                    update_tray_icon(&app, true);
+                    if should_notify {
+                        show_balloon(
+                            &app,
+                            &format!("Доступен smart-t9 v{ver}"),
+                            "Кликни сюда или выбери «Обновиться» в меню трея — скачает и поставит за пару секунд.",
+                        );
+                    }
+                }
+                Ok(None) => {
+                    if let Ok(mut slot) = app.available_update.lock() {
+                        *slot = None;
+                    }
+                    update_tray_icon(&app, true);
+                    if manual {
+                        let title = wide(&format!("smart-t9 v{CURRENT_VERSION}"));
+                        let msg = wide("У тебя уже последняя версия.");
+                        unsafe {
+                            MessageBoxW(null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if manual {
+                        let title = wide(&format!("smart-t9 v{CURRENT_VERSION}"));
+                        let msg = wide(&format!("Не удалось проверить обновления на GitHub:\n{e}"));
+                        unsafe {
+                            MessageBoxW(null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+                        }
+                    }
+                }
+            }
+        });
+}
+
+fn start_update_install(app: &Arc<AppState>) {
+    let info = match app.available_update.lock() {
+        Ok(slot) => slot.clone(),
+        Err(_) => None,
+    };
+    let Some(info) = info else {
+        return;
+    };
+    if app.updating.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    let _ = thread::Builder::new()
+        .name("smart-t9-update-apply".into())
+        .spawn(move || {
+            show_balloon(
+                &app,
+                &format!("Обновление до v{}", info.version),
+                "Скачиваю новый smart-t9.exe с GitHub...",
+            );
+            match updater::download_and_launch_update(&info) {
+                Ok(_) => {
+                    let hwnd = app.tray_hwnd.load(Ordering::Relaxed) as HWND;
+                    if !hwnd.is_null() {
+                        unsafe {
+                            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        }
+                    }
+                }
+                Err(e) => {
+                    app.updating.store(false, Ordering::SeqCst);
+                    let title = wide(&format!("smart-t9 v{CURRENT_VERSION}"));
+                    let msg = wide(&format!("Не удалось обновиться до v{}:\n{e}", info.version));
+                    unsafe {
+                        MessageBoxW(null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+                    }
+                }
+            }
+        });
 }
 
 fn update_tray_icon(app: &AppState, force: bool) {
@@ -835,7 +966,16 @@ fn update_tray_icon(app: &AppState, force: bool) {
     let active = app.enabled.load(Ordering::Relaxed);
     let blocked = app.timing.total_blocked.load(Ordering::Relaxed);
     let fixed = app.total_typos_fixed.load(Ordering::Relaxed) + app.total_chatter_collapses.load(Ordering::Relaxed);
-    let sig = (active as u32) ^ ((blocked as u32).wrapping_mul(31)) ^ ((fixed as u32).wrapping_mul(97));
+    let avail_ver = app
+        .available_update
+        .lock()
+        .ok()
+        .and_then(|u| u.as_ref().map(|x| x.version.clone()));
+    let has_upd = avail_ver.is_some() as u32;
+    let sig = (active as u32)
+        ^ ((blocked as u32).wrapping_mul(31))
+        ^ ((fixed as u32).wrapping_mul(97))
+        ^ (has_upd.wrapping_mul(131));
     if !force && app.last_tip_hash.swap(sig, Ordering::Relaxed) == sig {
         return;
     }
@@ -849,12 +989,24 @@ fn update_tray_icon(app: &AppState, force: bool) {
         nid.uID = 1;
         nid.uFlags = NIF_ICON | NIF_TIP;
         nid.hIcon = icon;
-        let tip = if app.model.word_entries == 0 {
-            format!("smart-t9 v2 [{} | NO MODEL] | {:.1} MB | chatter: {}", if active { "ON" } else { "PAUSED" }, current_working_set_mb(), blocked)
-        } else {
-            format!("smart-t9 v2 [{}] | {:.1} MB | chatter: {} | fixed: {}", if active { "ON" } else { "PAUSED" }, current_working_set_mb(), blocked, fixed)
+        let state = if active { "вкл" } else { "пауза" };
+        let upd_suffix = match &avail_ver {
+            Some(v) => format!(" · обнова v{v}"),
+            None => String::new(),
         };
-        fill_tip(&mut nid, &tip);
+        let tip = if app.model.word_entries == 0 {
+            format!(
+                "smart-t9 v{CURRENT_VERSION} ({state}, нет модели) · {:.1} МБ{upd_suffix}",
+                current_working_set_mb()
+            )
+        } else {
+            format!(
+                "smart-t9 v{CURRENT_VERSION} ({state}) · {:.1} МБ · поправлено {}{upd_suffix}",
+                current_working_set_mb(),
+                blocked + fixed
+            )
+        };
+        fill_wbuf(&mut nid.szTip, &tip);
         Shell_NotifyIconW(NIM_MODIFY, &nid);
         if !icon.is_null() {
             DestroyIcon(icon);
@@ -874,7 +1026,7 @@ fn show_stats_dialog(app: &AppState) {
     let mut keys_line = String::new();
     for k in app.timing.key_snapshot_sorted().into_iter().take(6) {
         keys_line.push_str(&format!(
-            "\n  VK 0x{:02X}: порог {} мс | блок {} | дребезг {} | норм {}",
+            "\n  VK 0x{:02X}: порог {} мс · блок {} · повторы {} · норм {}",
             k.vk, k.block_ms, k.blocked_count, k.short_bounces, k.normal_taps
         ));
     }
@@ -883,16 +1035,16 @@ fn show_stats_dialog(app: &AppState) {
     }
 
     let msg = format!(
-        "smart-t9 v2 — статистика\n\n\
+        "smart-t9 v{CURRENT_VERSION} — статистика\n\n\
          RAM (Working Set): {:.2} МБ\n\
-         Модель: {:.2} МБ ({} char n-gram, {} words, {:.2} МБ morph Bloom)\n\
-         Фуллскрин-обход активен сейчас: {}\n\n\
-         Срезано аппаратного дребезга: {}\n\
+         Модель: {:.2} МБ ({} char n-gram, {} слов, {:.2} МБ morph)\n\
+         Пауза для полноэкранной игры сейчас: {}\n\n\
+         Срезано двойных нажатий: {}\n\
          Самооткатов порога: {}\n\
-         Схлопнуто двойных букв: {}\n\
+         Убрано лишних повторов букв: {}\n\
          Исправлено опечаток: {}\n\
-         Отмен по Backspace (защищено навсегда): {}\n\n\
-         Адаптация по клавишам (сохраняется в keys_state.bin):{}",
+         Отменено по Backspace (запомнено): {}\n\n\
+         Пороги по клавишам:{}",
         mem,
         model_stats.file_bytes as f64 / (1024.0 * 1024.0),
         model_stats.char_entries,
@@ -906,14 +1058,14 @@ fn show_stats_dialog(app: &AppState) {
         undos,
         keys_line
     );
-    let title = wide("smart-t9 v2");
+    let title = wide(&format!("smart-t9 v{CURRENT_VERSION}"));
     let text = wide(&msg);
     unsafe {
         MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
     }
 }
 
-unsafe fn show_tray_menu(hwnd: HWND, app: &AppState) {
+unsafe fn show_tray_menu(hwnd: HWND, app: &Arc<AppState>) {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
@@ -921,38 +1073,56 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &AppState) {
     let active = app.enabled.load(Ordering::Relaxed);
     let typos = app.autocorrect.load(Ordering::Relaxed);
     let hard = app.hard_block.load(Ordering::Relaxed);
+    let autostart = install::autostart_enabled();
+    let avail_ver = app
+        .available_update
+        .lock()
+        .ok()
+        .and_then(|u| u.as_ref().map(|x| x.version.clone()));
 
     let status = wide(&format!(
-        "smart-t9 v2  |  {:.1} MB  |  {} blocked / {} fixed",
+        "smart-t9 v{CURRENT_VERSION} · {:.1} МБ",
         current_working_set_mb(),
-        app.timing.total_blocked.load(Ordering::Relaxed),
-        app.total_typos_fixed.load(Ordering::Relaxed) + app.total_chatter_collapses.load(Ordering::Relaxed),
     ));
     AppendMenuW(menu, MF_STRING, ID_STATUS, status.as_ptr());
+
+    if let Some(ver) = &avail_ver {
+        let l_up = wide(&format!("Обновиться до v{ver}"));
+        AppendMenuW(menu, MF_STRING, ID_APPLY_UPDATE, l_up.as_ptr());
+    }
+
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
-    let l_on = wide("Включено (Ctrl+Alt+P)");
+    let l_on = wide("Работает (Ctrl+Alt+P)");
     AppendMenuW(menu, MF_STRING | if active { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_ENABLED, l_on.as_ptr());
-    let l_ty = wide("Автоисправление опечаток");
-    AppendMenuW(menu, MF_STRING | if typos { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_TYPOS, l_ty.as_ptr());
-    let l_hb = wide("Аппаратный антидребезг");
-    AppendMenuW(menu, MF_STRING | if hard { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_HARD_BLOCK, l_hb.as_ptr());
-    let autostart = install::autostart_enabled();
     let l_as = wide("Автозапуск с Windows");
     AppendMenuW(menu, MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_AUTOSTART, l_as.as_ptr());
 
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    let l_st = wide("Статистика и клавиши...");
-    AppendMenuW(menu, MF_STRING, ID_SHOW_STATS, l_st.as_ptr());
-    let l_cf = wide("Открыть config.ini");
-    AppendMenuW(menu, MF_STRING, ID_OPEN_CONFIG, l_cf.as_ptr());
-    let l_rl = wide("Перечитать config.ini");
-    AppendMenuW(menu, MF_STRING, ID_RELOAD_CONFIG, l_rl.as_ptr());
-    let l_od = wide("Открыть папку");
-    AppendMenuW(menu, MF_STRING, ID_OPEN_DIR, l_od.as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    let l_un = wide("Удалить с ПК...");
-    AppendMenuW(menu, MF_STRING, ID_UNINSTALL, l_un.as_ptr());
+    let sub = CreatePopupMenu();
+    if !sub.is_null() {
+        let l_ty = wide("Исправлять опечатки");
+        AppendMenuW(sub, MF_STRING | if typos { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_TYPOS, l_ty.as_ptr());
+        let l_hb = wide("Убирать двойные нажатия");
+        AppendMenuW(sub, MF_STRING | if hard { MF_CHECKED } else { MF_UNCHECKED }, ID_TOGGLE_HARD_BLOCK, l_hb.as_ptr());
+        AppendMenuW(sub, MF_SEPARATOR, 0, null());
+        let l_st = wide("Статистика...");
+        AppendMenuW(sub, MF_STRING, ID_SHOW_STATS, l_st.as_ptr());
+        let l_cf = wide("Настройки (config.ini)");
+        AppendMenuW(sub, MF_STRING, ID_OPEN_CONFIG, l_cf.as_ptr());
+        let l_rl = wide("Перечитать настройки");
+        AppendMenuW(sub, MF_STRING, ID_RELOAD_CONFIG, l_rl.as_ptr());
+        let l_od = wide("Открыть папку");
+        AppendMenuW(sub, MF_STRING, ID_OPEN_DIR, l_od.as_ptr());
+        let l_cu = wide("Проверить обновления");
+        AppendMenuW(sub, MF_STRING, ID_CHECK_UPDATES, l_cu.as_ptr());
+        AppendMenuW(sub, MF_SEPARATOR, 0, null());
+        let l_un = wide("Удалить с ПК...");
+        AppendMenuW(sub, MF_STRING, ID_UNINSTALL, l_un.as_ptr());
+
+        let l_more = wide("Ещё");
+        AppendMenuW(menu, MF_POPUP, sub as usize, l_more.as_ptr());
+    }
+
     let l_ex = wide("Выход");
     AppendMenuW(menu, MF_STRING, ID_EXIT, l_ex.as_ptr());
 
@@ -964,6 +1134,8 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &AppState) {
 
     match cmd {
         ID_TOGGLE_ENABLED => toggle_enabled(app),
+        ID_APPLY_UPDATE => start_update_install(app),
+        ID_CHECK_UPDATES => trigger_update_check(app, true),
         ID_TOGGLE_TYPOS => {
             let next = !app.autocorrect.load(Ordering::Relaxed);
             app.autocorrect.store(next, Ordering::Relaxed);
@@ -992,6 +1164,7 @@ unsafe fn show_tray_menu(hwnd: HWND, app: &AppState) {
             app.autocorrect.store(new_cfg.autocorrect_typos, Ordering::Relaxed);
             app.hard_block.store(new_cfg.chatter_hard_block, Ordering::Relaxed);
             app.fullscreen_bypass.store(new_cfg.fullscreen_bypass, Ordering::Relaxed);
+            app.check_updates.store(new_cfg.check_updates, Ordering::Relaxed);
             app.timing.update_bounds(new_cfg.chatter_initial_ms, new_cfg.chatter_max_block_ms);
             if let Ok(mut c) = app.config.lock() {
                 *c = new_cfg;
@@ -1031,6 +1204,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONDOWN {
                 if let Some(app) = APP.get() {
                     show_tray_menu(hwnd, app);
+                }
+            } else if ev == NIN_BALLOONUSERCLICK {
+                if let Some(app) = APP.get() {
+                    start_update_install(app);
                 }
             }
             0
@@ -1108,10 +1285,15 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         autocorrect: AtomicBool::new(cfg.autocorrect_typos),
         hard_block: AtomicBool::new(cfg.chatter_hard_block),
         fullscreen_bypass: AtomicBool::new(cfg.fullscreen_bypass),
+        check_updates: AtomicBool::new(cfg.check_updates),
         debug_log: AtomicBool::new(cfg.debug_log),
         running: AtomicBool::new(true),
         is_fullscreen: AtomicBool::new(false),
         last_tip_hash: AtomicU32::new(0),
+        available_update: Mutex::new(None),
+        last_notified_tag: Mutex::new(String::new()),
+        update_checking: AtomicBool::new(false),
+        updating: AtomicBool::new(false),
         config: Mutex::new(cfg),
         user: Mutex::new(user),
         word: Mutex::new(LiveWord::new()),
@@ -1126,12 +1308,15 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
 
     let _ = APP.set(app.clone());
 
-    // Background thread handles fullscreen polling (2s), off-lock snapshot saving (30s), and config writes.
+    // Background thread handles fullscreen polling (2s), off-lock snapshot saving (30s),
+    // periodic anonymous update checks (~16s after launch, then every ~8h), and config writes.
     let saver_app = app.clone();
     let saver_handle = thread::Builder::new()
         .name("smart-t9-saver".into())
         .spawn(move || {
             let mut ticks = 0u32;
+            let mut update_ticks = 0u32;
+            let mut initial_update_checked = false;
             loop {
                 match saver_rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(SaverMsg::SaveConfig(body)) => {
@@ -1155,6 +1340,19 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
                             ticks = 0;
                             flush_snapshots_off_lock(&saver_app);
                             update_tray_icon(&saver_app, false);
+                        }
+                        if saver_app.check_updates.load(Ordering::Relaxed) {
+                            update_ticks += 1;
+                            let due = if !initial_update_checked {
+                                update_ticks >= 8 // ~16s after startup
+                            } else {
+                                update_ticks >= 14_400 // ~8h
+                            };
+                            if due {
+                                initial_update_checked = true;
+                                update_ticks = 0;
+                                trigger_update_check(&saver_app, false);
+                            }
                         }
                     }
                 }
@@ -1181,7 +1379,7 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
-            wide("smart-t9 v2").as_ptr(),
+            wide(&format!("smart-t9 v{CURRENT_VERSION}")).as_ptr(),
             0,
             0,
             0,
@@ -1208,11 +1406,11 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = icon;
         let init_tip = if app.model.word_entries == 0 {
-            "smart-t9 v2 [ON | NO MODEL]"
+            format!("smart-t9 v{CURRENT_VERSION} (вкл, нет модели)")
         } else {
-            "smart-t9 v2 [ON]"
+            format!("smart-t9 v{CURRENT_VERSION} (вкл)")
         };
-        fill_tip(&mut nid, init_tip);
+        fill_wbuf(&mut nid.szTip, &init_tip);
         Shell_NotifyIconW(NIM_ADD, &nid);
         if !icon.is_null() {
             DestroyIcon(icon);
@@ -1237,7 +1435,7 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         if debug_log {
             let st = app.model.stats();
             eprintln!(
-                "[smart-t9 v2] Running | RAM={:.2} MB | model={} chars / {} words / {:.2} MB bloom | mouse_hook={} | Ctrl+Alt+P to pause",
+                "[smart-t9 v{CURRENT_VERSION}] Running | RAM={:.2} MB | model={} chars / {} words / {:.2} MB bloom | mouse_hook={} | Ctrl+Alt+P to pause",
                 current_working_set_mb(),
                 st.char_entries,
                 st.word_entries,

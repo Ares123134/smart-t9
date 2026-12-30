@@ -5,4 +5,5 @@ pub mod hash;
 pub mod install;
 pub mod layout;
 pub mod model;
+pub mod updater;
 pub mod win_hook;

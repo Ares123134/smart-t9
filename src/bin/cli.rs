@@ -296,10 +296,39 @@ fn cmd_test(args: &[String]) {
         ("better", 70, "better", "en_intent_double_fast"),
         ("running", 70, "running", "en_intent_double_fast"),
         ("stopping", 70, "stopping", "en_intent_double_fast"),
-        // 3. Expressive elongations (normal gaps => KEEP!)
+        // 3. Expressive elongations (normal AND fast human rhythm => KEEP!)
         ("даааа", 140, "даааа", "elongation_keep"),
         ("привееет", 140, "привееет", "elongation_keep"),
         ("блииин", 140, "блииин", "elongation_keep"),
+        ("еблааан", 90, "еблааан", "elongation_fast_keep"),
+        ("даааа", 90, "даааа", "elongation_fast_keep"),
+        ("привееет", 90, "привееет", "elongation_fast_keep"),
+        ("сукааа", 90, "сукааа", "elongation_fast_keep"),
+        ("лооол", 90, "лооол", "elongation_fast_keep"),
+        // 3b. Laughter / rapid alternating key-mash (MUST KEEP!)
+        ("ахахаха", 55, "ахахаха", "laugh_keep"),
+        ("ахахах", 55, "ахахах", "laugh_keep"),
+        ("ахахха", 55, "ахахха", "laugh_keep"),
+        ("ахпхпх", 55, "ахпхпх", "laugh_keep"),
+        ("ахваыхах", 55, "ахваыхах", "laugh_keep"),
+        ("ываываыв", 55, "ываываыв", "laugh_keep"),
+        ("хдхдхд", 55, "хдхдхд", "laugh_keep"),
+        ("hahaha", 55, "hahaha", "laugh_en_keep"),
+        ("lololo", 55, "lololo", "laugh_en_lol_keep"),
+        // 3c. Profanity / slang 1-edit typos & valid slang/inflection preservation
+        ("заебался", 160, "заебался", "slang_zaebalsya_keep"),
+        ("заебала", 160, "заебала", "slang_zaebala_keep"),
+        ("заебали", 160, "заебали", "slang_zaebali_keep"),
+        ("ахуительно", 160, "ахуительно", "slang_ahuitelno_keep"),
+        ("афигенно", 160, "афигенно", "slang_afigenno_keep"),
+        ("еблан", 160, "еблан", "slang_eblan_keep"),
+        ("заабался", 160, "заебался", "slang_zaebalsya_a"),
+        ("заебалса", 160, "заебался", "slang_zaebalsya_end_a"),
+        ("зоебался", 160, "заебался", "slang_zaebalsya_o"),
+        ("заибался", 160, "заебался", "slang_zaebalsya_i"),
+        ("заебвлся", 160, "заебался", "slang_zaebalsya_adj"),
+        ("заеблся", 160, "заебался", "slang_zaebalsya_miss_a"),
+        ("опробывать", 160, "опробовать", "ru_oprobovat"),
         // 4. Transpositions, missing/extra, adjacent-key, missing doubles
         ("пирвет", 160, "привет", "ru_transpose"),
         ("првиет", 160, "привет", "ru_transpose"),
@@ -489,8 +518,58 @@ fn cmd_test(args: &[String]) {
     let reloaded_ms = kt_reloaded.key_snapshot_sorted().into_iter().find(|k| k.vk == b'T').unwrap().block_ms;
     assert_eq!(reloaded_ms, after_ms, "reloaded threshold must match saved");
 
+    // E. Alternating laughter/mash bursts (`ахахаха`, `а-ха-ха-ха`) & non-blockable keys (Space/Enter)
+    //    MUST NOT block and MUST NOT poison per-key thresholds.
+    let kt_laugh = KeyTimingTracker::new(26, 52);
+    let mut tl = 1_000u32;
+    let vk_a = 0x46u8;
+    let vk_h = 0xDBu8;
+    let vk_dash = 0xBDu8;
+    for _ in 0..20 {
+        assert!(!kt_laugh.on_keydown(vk_a, tl, true).block, "alternating А in ахахаха must not block");
+        kt_laugh.on_keyup(vk_a, tl + 15);
+        tl += 20;
+        assert!(!kt_laugh.on_keydown(vk_h, tl, true).block, "alternating Х in ахахаха must not block");
+        kt_laugh.on_keyup(vk_h, tl + 15);
+        tl += 20;
+    }
+    for _ in 0..20 {
+        assert!(!kt_laugh.on_keydown(vk_a, tl, true).block, "alternating А in а-ха-ха must not block");
+        kt_laugh.on_keyup(vk_a, tl + 12);
+        tl += 16;
+        assert!(!kt_laugh.on_keydown(vk_dash, tl, true).block, "dash in а-ха-ха must not block");
+        kt_laugh.on_keyup(vk_dash, tl + 12);
+        tl += 16;
+        assert!(!kt_laugh.on_keydown(vk_h, tl, true).block, "alternating Х in а-ха-ха must not block");
+        kt_laugh.on_keyup(vk_h, tl + 12);
+        tl += 16;
+    }
+    for _ in 0..20 {
+        assert!(!kt_laugh.on_keydown(0x20, tl, false).block, "space allow_block=false must never block");
+        kt_laugh.on_keyup(0x20, tl + 20);
+        tl += 35;
+        assert!(!kt_laugh.on_keydown(0x0D, tl, false).block, "enter allow_block=false must never block");
+        kt_laugh.on_keyup(0x0D, tl + 20);
+        tl += 35;
+    }
+    assert!(
+        kt_laugh.key_snapshot_sorted().is_empty(),
+        "alternating laughter and unblocked keys must NOT poison thresholds: {:?}",
+        kt_laugh.key_snapshot_sorted().into_iter().map(|k| (k.vk, k.block_ms, k.short_bounces)).collect::<Vec<_>>()
+    );
+
+    // F. Updater semver + FIPS 180-4 SHA-256 checks
+    assert!(smart_t9::updater::is_newer_version("v0.3.1", "0.3.0"));
+    assert!(smart_t9::updater::is_newer_version("0.10.0", "0.3.9"));
+    assert!(!smart_t9::updater::is_newer_version("v0.3.0", "0.3.0"));
+    assert!(!smart_t9::updater::is_newer_version("v0.2.9", "0.3.0"));
+    assert_eq!(
+        smart_t9::updater::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
     println!(
-        "\nResult: {}/{} passed ({} failed) | load={:.1}ms | RAM={:.2} MB | undo-iso=OK | healthy-aging=OK | wrap=OK | chatter-adapt={}->{}ms | persist=OK",
+        "\nResult: {}/{} passed ({} failed) | load={:.1}ms | RAM={:.2} MB | undo-iso=OK | healthy-aging=OK | wrap=OK | laugh-guard=OK | chatter-adapt={}->{}ms | persist=OK | updater=OK",
         pass,
         cases.len(),
         fail,

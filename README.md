@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <b>~12 МБ RAM</b> &nbsp;·&nbsp; <b>0% CPU</b> &nbsp;·&nbsp; <b>10.5 МБ .exe</b> &nbsp;·&nbsp; <b>без логов и интернета</b><br/>
+  <b>~12 МБ RAM</b> &nbsp;·&nbsp; <b>0% CPU</b> &nbsp;·&nbsp; <b>10.5 МБ .exe</b> &nbsp;·&nbsp; <b>без логов и телеметрии</b><br/>
   <sub>легче, чем одна открытая вкладка в браузере</sub>
 </p>
 
@@ -17,7 +17,7 @@
 
 Маленькая прога в трей для Windows. Начала двоить кнопка на клаве (`приветт`, `helloo`) или промахиваешься по буквам (`пирвет`, `превет`, `спасиба`) — она тихо правит это прямо пока печатаешь.
 
-Сама понимает, какая именно клавиша глючит, и трогает только её. Нормальные двойные (`оттуда`, `класс`, `группа`, `address`), растягивания (`даааа`, `привееет`), сленг, мат, ссылки и код не ломает. В полноэкранных играх сама выключается, плюс популярные игры и менеджеры паролей уже в исключениях. В сеть не лезет и то, что ты пишешь, нигде не сохраняет.
+Сама понимает, какая именно клавиша глючит, и трогает только её. Нормальные двойные (`оттуда`, `класс`, `группа`, `address`), смех и быстрый спам (`ахахаха`, `а-ха-ха-ха`, `hahaha`), растянутые слова (`даааа`, `привееет`, `еблааан`), сленг, мат, ссылки и код не ломает. В полноэкранных играх сама выключается, плюс популярные игры и менеджеры паролей уже в исключениях. Текст нигде не сохраняет и никакую телеметрию не шлёт; умеет только тихо проверять новые версии на GitHub Releases и предлагать обновиться в один клик (отключается строкой `check_updates = false` в `config.ini`).
 
 ### Как поставить
 
@@ -30,7 +30,8 @@
 
 - **`Ctrl + Alt + P`** — пауза / включить обратно.
 - **`Backspace` сразу после правки** — вернуть как написал (запомнит слово и больше не тронет; после `Enter` в чатах не откатывает).
-- **ПКМ по иконке у часов** — настройки, статистика, автозапуск и удаление.
+- **ПКМ по иконке у часов** — минимальное меню (пауза, автозапуск, выход), всё остальное спрятано в **Ещё ▸** (настройки, статистика, проверка обновлений и удаление).
+- **Обновления** — когда выйдет новая версия, придёт тихое уведомление у часов. Клик по нему скачает новый `.exe`, сверит SHA-256 и сам перезапустит прогу.
 
 <sub>С наступающим, пусть в новом году кнопки не даблят.</sub>
 
@@ -61,11 +62,11 @@ cargo build --release                                  # сборка (моде�
 <details>
 <summary><b>English</b></summary>
 
-**smart-t9** is a tiny Windows tray app in pure Rust (**~12 MB RAM**, **0% idle CPU**, **10.5 MB single exe**, **no internet / no logging**) that stops keys from double-typing (`helloo → hello`, `приветт → привет`) and fixes common RU/EN typos (`becuase → because`, `teh → the`).
-
+- **smart-t9** is a tiny Windows tray app in pure Rust (**~12 MB RAM**, **0% idle CPU**, **10.5 MB single exe**, **no telemetry / no text logging**) that stops keys from double-typing (`helloo → hello`, `приветт → привет`) and fixes common RU/EN typos (`becuase → because`, `teh → the`).
 - Download **[smart-t9.exe](https://github.com/AresW-dev/smart-t9/releases/latest)** and run it (installs per-user with autostart; click **More info → Run anyway** on SmartScreen since it's unsigned).
-- Learns a separate timing threshold per failing key while leaving healthy keys and intentional doubles (`address`, `оттуда`) alone.
-- Auto-pauses in fullscreen games. `Ctrl+Alt+P` to toggle, `Backspace` right after a fix to undo and remember the word, or tray → **Удалить с ПК...** / `--uninstall` to remove.
+- Learns a separate timing threshold per failing key while leaving healthy keys, rapid laughter/alternating bursts (`hahaha`, `ахахаха`), expressive stretching (`даааа`), and intentional doubles (`address`, `оттуда`) alone.
+- Auto-pauses in fullscreen games. `Ctrl+Alt+P` to toggle, `Backspace` right after a fix to undo and remember the word. Compact tray menu (extra tools live under **Ещё ▸**).
+- Optional anonymous GitHub Releases update checker with SHA-256 verification and 1-click self-update (disable with `check_updates = false` in `config.ini`).
 - Build from source: `cargo build --release` (MIT license).
 
 </details>

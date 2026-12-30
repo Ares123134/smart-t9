@@ -166,8 +166,9 @@ pub fn analyze_word(
         };
     }
 
-    // Expressive elongation guard (`даааа`, `привееет`, `блииин`): normal gaps => keep.
-    if has_long_run_without_chatter(norm, char_gaps_ms, cfg.chatter_suspect_ms) {
+    // Expressive elongation guard (`даааа`, `привееет`, `блииин`, `еблааан`, `лооол`):
+    // 3+ identical letters stay untouched unless a gap is genuinely hardware-bounce fast (< 62ms).
+    if has_long_run_without_chatter(norm, char_gaps_ms) {
         return AnalysisResult {
             typed_score,
             typed_known,
@@ -176,6 +177,19 @@ pub fn analyze_word(
             typed_char_lp,
             correction: None,
             skipped_reason: Some("expressive_elongation"),
+        };
+    }
+
+    // Laughter / alternating keyboard-mash guard (`ахахаха`, `ахахха`, `ахваыхах`, `ываываыв`, `hahaha`).
+    if !typed_known && is_expressive_mash(norm) {
+        return AnalysisResult {
+            typed_score,
+            typed_known,
+            typed_has_uni,
+            typed_is_morph,
+            typed_char_lp,
+            correction: None,
+            skipped_reason: Some("expressive_mash"),
         };
     }
 
@@ -219,13 +233,22 @@ pub fn analyze_word(
                 }
                 // Never replace a plausible unknown word with an obscure low-freq corpus word
                 // (prevents `ротации -> нотации`, `фикшу -> фишку`, `превет -> ревет`!).
-                let min_cand_lp = match kind {
-                    EditKind::Vowel2 => -10.5,
-                    EditKind::PhoneticSub => -12.0,
-                    EditKind::Delete => -11.5,
-                    EditKind::Substitute | EditKind::Transpose => -12.5,
-                    EditKind::Insert => -12.8,
-                    _ => -18.0,
+                // For longer words (len >= 7) the edit-1 neighborhood is extremely sparse, so
+                // valid lower-frequency words (e.g. `заебался` count 28) stay recoverable.
+                let min_cand_lp = if len >= 7 {
+                    match kind {
+                        EditKind::Vowel2 => -13.0,
+                        _ => -16.8,
+                    }
+                } else {
+                    match kind {
+                        EditKind::Vowel2 => -10.5,
+                        EditKind::PhoneticSub => -12.0,
+                        EditKind::Delete => -11.5,
+                        EditKind::Substitute | EditKind::Transpose => -12.5,
+                        EditKind::Insert => -12.8,
+                        _ => -18.0,
+                    }
                 };
                 if cand_uni_lp < min_cand_lp {
                     return;
@@ -388,9 +411,13 @@ pub fn analyze_word(
             }
             tmp[..i].copy_from_slice(&norm[..i]);
             tmp[i..(len - 1)].copy_from_slice(&norm[(i + 1)..len]);
-            if model.lookup_word_logp(&tmp[..(len - 1)], script).is_some() {
-                let prior = if i == 0 || i == len - 1 { -6.5 } else { -3.0 };
-                consider(&mut best, &tmp[..(len - 1)], EditKind::Delete, 0.0, prior, &[]);
+            if let Some(cand_lp) = model.lookup_word_logp(&tmp[..(len - 1)], script) {
+                // Avoid chopping off trailing letters (often valid Russian plural/case endings
+                // on slang/unseen words, e.g. `заебали -> заебал`, `нормас -> норма`).
+                if !(i == len - 1 && cand_lp < -10.5) {
+                    let prior = if i == 0 || i == len - 1 { -6.5 } else { -3.0 };
+                    consider(&mut best, &tmp[..(len - 1)], EditKind::Delete, 0.0, prior, &[]);
+                }
             }
         }
 
@@ -420,9 +447,16 @@ pub fn analyze_word(
             let orig_c = norm[i];
             for &alt in confs {
                 tmp[i] = alt;
-                if model.lookup_word_logp(&tmp[..len], script).is_some() {
-                    let prior = if i == 0 { -4.2 } else { -2.2 };
-                    consider(&mut best, &tmp[..len], EditKind::PhoneticSub, 0.0, prior, &[]);
+                if let Some(cand_lp) = model.lookup_word_logp(&tmp[..len], script) {
+                    // Protect word-initial slang spellings (`ахуенно`, `афигеть`) and trailing
+                    // inflectional vowel flips (`заебала -> заебало`), while keeping high-frequency
+                    // corrections (`спасибо`, `огромный`) and `-са -> -ся` reflexive typos.
+                    let block_initial = i == 0 && cand_lp < -11.5;
+                    let block_ending = i == len - 1 && !matches!((orig_c, alt), ('а', 'я')) && cand_lp < -10.5;
+                    if !block_initial && !block_ending {
+                        let prior = if i == 0 { -4.2 } else { -2.2 };
+                        consider(&mut best, &tmp[..len], EditKind::PhoneticSub, 0.0, prior, &[]);
+                    }
                 }
             }
             tmp[i] = orig_c;
@@ -513,7 +547,10 @@ pub fn analyze_word(
     }
 }
 
-fn has_long_run_without_chatter(norm: &[char], char_gaps_ms: &[u32], suspect_ms: u32) -> bool {
+fn has_long_run_without_chatter(norm: &[char], char_gaps_ms: &[u32]) -> bool {
+    // Only treat a 3+ identical-letter run as hardware chatter if at least one duplicate
+    // arrived in the true switch-bounce range (< 62 ms). Rapid manual stretching at 70-120 ms stays intact.
+    const RUN_CHATTER_CUTOFF_MS: u32 = 62;
     let mut i = 0;
     while i < norm.len() {
         let mut j = i + 1;
@@ -523,7 +560,7 @@ fn has_long_run_without_chatter(norm: &[char], char_gaps_ms: &[u32], suspect_ms:
         if j - i >= 3 {
             let mut any_fast = false;
             for k in (i + 1)..j {
-                if char_gaps_ms.get(k).copied().unwrap_or(999) < suspect_ms {
+                if char_gaps_ms.get(k).copied().unwrap_or(999) < RUN_CHATTER_CUTOFF_MS {
                     any_fast = true;
                     break;
                 }
@@ -533,6 +570,61 @@ fn has_long_run_without_chatter(norm: &[char], char_gaps_ms: &[u32], suspect_ms:
             }
         }
         i = j;
+    }
+    false
+}
+
+/// Structural detector for laughter / alternating key-mash bursts (ZERO hardcoded words):
+/// - `ахах`, `ахаха`, `ахахха`, `ахпхпх`, `ахваыхах`, `ываываыв`, `хдхдхд`, `hahaha`, `lololo`.
+fn is_expressive_mash(norm: &[char]) -> bool {
+    let n = norm.len();
+    if n < 4 {
+        return false;
+    }
+    // Count distinct letters using a tiny stack array.
+    let mut uniq = ['\0'; 16];
+    let mut uniq_cnt = 0usize;
+    for &c in norm {
+        let mut seen = false;
+        for &u in &uniq[..uniq_cnt] {
+            if u == c {
+                seen = true;
+                break;
+            }
+        }
+        if !seen && uniq_cnt < uniq.len() {
+            uniq[uniq_cnt] = c;
+            uniq_cnt += 1;
+        }
+    }
+    // Only 2 distinct letters alternating over >= 4 chars (`ахах`, `хахаха`, `хдхд`, `lolo`).
+    if uniq_cnt <= 2 && n >= 4 {
+        return true;
+    }
+    // Low entropy burst (e.g. `ахахха`, `ахпхпх`, `ываываыв`, `ахахах`): <= 3 distinct chars over >= 5 chars
+    // with repeating non-adjacent characters.
+    if uniq_cnt <= 3 && n >= 5 {
+        let mut alt_hits = 0usize;
+        for i in 2..n {
+            if norm[i] == norm[i - 2] || (i >= 3 && norm[i] == norm[i - 3]) {
+                alt_hits += 1;
+            }
+        }
+        if alt_hits >= 2 {
+            return true;
+        }
+    }
+    // Alternating period-2 or period-3 pattern spanning >= 4 positions inside a longer mash (`ахваыхах`).
+    if n >= 6 && uniq_cnt * 2 <= n {
+        let mut alt_hits = 0usize;
+        for i in 2..n {
+            if norm[i] == norm[i - 2] || (i >= 3 && norm[i] == norm[i - 3]) {
+                alt_hits += 1;
+            }
+        }
+        if alt_hits >= 3 {
+            return true;
+        }
     }
     false
 }

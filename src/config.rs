@@ -22,6 +22,8 @@ pub struct Config {
     pub fullscreen_bypass: bool,
     /// Off by default to avoid `WH_MOUSE_LL` overhead on 1000-8000 Hz gaming mice.
     pub mouse_hook: bool,
+    /// Check GitHub Releases for newer versions (zero user data sent).
+    pub check_updates: bool,
     pub debug_log: bool,
 
     /// Posterior gain thresholds (nats) AFTER applying `channel_prior` and `timing_bonus`.
@@ -56,6 +58,7 @@ impl Default for Config {
             undo_enabled: true,
             fullscreen_bypass: true,
             mouse_hook: false,
+            check_updates: true,
             debug_log: false,
 
             min_gain_collapse: 2.2,
@@ -137,6 +140,7 @@ impl Config {
                 "undo_enabled" => if let Some(b) = parse_bool(val) { self.undo_enabled = b; },
                 "fullscreen_bypass" => if let Some(b) = parse_bool(val) { self.fullscreen_bypass = b; },
                 "mouse_hook" => if let Some(b) = parse_bool(val) { self.mouse_hook = b; },
+                "check_updates" => if let Some(b) = parse_bool(val) { self.check_updates = b; },
                 "debug_log" => if let Some(b) = parse_bool(val) { self.debug_log = b; },
                 "min_gain_collapse" => if let Ok(n) = val.parse::<f32>() { self.min_gain_collapse = n.clamp(0.1, 15.0); },
                 "min_gain_collapse_timed" => if let Ok(n) = val.parse::<f32>() { self.min_gain_collapse_timed = n.clamp(-2.0, 10.0); },
@@ -165,7 +169,7 @@ impl Config {
 
     pub fn render_ini(&self) -> String {
         format!(
-"# smart-t9 v2 configuration
+"# smart-t9 v0.3.0 configuration
 # Hotkey pause/resume: Ctrl+Alt+P
 
 enabled = {}
@@ -181,6 +185,7 @@ chatter_block_space = {}
 undo_enabled = {}
 fullscreen_bypass = {}
 mouse_hook = {}
+check_updates = {}
 debug_log = {}
 
 # Noisy-channel posterior gain thresholds (nats, AFTER channel_prior + timing_bonus)
@@ -208,6 +213,7 @@ excluded_processes = {}
             self.undo_enabled,
             self.fullscreen_bypass,
             self.mouse_hook,
+            self.check_updates,
             self.debug_log,
             self.min_gain_collapse,
             self.min_gain_collapse_timed,
