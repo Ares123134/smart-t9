@@ -362,7 +362,7 @@ pub fn download_and_launch_update(info: &UpdateInfo) -> Result<PathBuf, String> 
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
         .collect();
-    let dst = env::temp_dir().join(format!("smart-t9-update-{safe_ver}.exe"));
+    let dst = env::temp_dir().join(format!("smart-t9-dl-{safe_ver}.exe"));
     {
         let mut f = File::create(&dst).map_err(|e| format!("failed to write temp exe: {e}"))?;
         f.write_all(&bytes).map_err(|e| format!("write error: {e}"))?;

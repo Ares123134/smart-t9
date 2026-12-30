@@ -30,7 +30,10 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateBitmap, DeleteObject, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    BeginPaint, CreateBitmap, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
+    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
+    FW_NORMAL, FW_SEMIBOLD, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -51,18 +54,42 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetClassNameW, GetClipCursor, GetCursorInfo, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsZoomed,
-    LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CURSORINFO, CURSOR_SHOWING,
-    GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, ICONINFO, IDC_IBEAM, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LR_DEFAULTCOLOR, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    IsZoomed, KillTimer, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetTimer, SetWindowsHookExW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CURSORINFO, CURSOR_SHOWING, GWL_EXSTYLE, GWL_STYLE,
+    HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDC_IBEAM, IMAGE_ICON, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LR_DEFAULTCOLOR,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_INPUTLANGCHANGEREQUEST, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_UPDATE_POPUP: u32 = WM_APP + 2;
+const POPUP_W: i32 = 336;
+const POPUP_H: i32 = 104;
+const POPUP_TIMER_ID: usize = 1;
+// Update button rect inside popup (client coordinates)
+const BTN_UPD_X1: i32 = 18;
+const BTN_UPD_Y1: i32 = 60;
+const BTN_UPD_X2: i32 = 148;
+const BTN_UPD_Y2: i32 = 90;
+// Close "×" button rect inside popup (top-right)
+const BTN_CLS_X1: i32 = POPUP_W - 34;
+const BTN_CLS_Y1: i32 = 6;
+const BTN_CLS_X2: i32 = POPUP_W - 6;
+const BTN_CLS_Y2: i32 = 32;
+
+#[derive(Clone)]
+enum PopupMode {
+    Hidden,
+    Checking,
+    Available(String),
+    Downloading(String),
+}
 const ID_STATUS: usize = 1001;
 const ID_TOGGLE_ENABLED: usize = 1002;
 const ID_TOGGLE_TYPOS: usize = 1003;
@@ -181,6 +208,8 @@ struct AppState {
     last_notified_tag: Mutex<String>,
     update_checking: AtomicBool,
     updating: AtomicBool,
+    popup_hwnd: AtomicIsize,
+    popup_mode: Mutex<PopupMode>,
 
     total_typos_fixed: AtomicU64,
     total_chatter_collapses: AtomicU64,
@@ -976,8 +1005,8 @@ fn toggle_enabled(app: &AppState) {
     update_tray_icon(app, true);
 }
 
-unsafe fn create_tray_icon(active: bool) -> HICON {
-    if active {
+unsafe fn create_tray_icon(active: bool, has_update: bool) -> HICON {
+    if active && !has_update {
         // Use the embedded custom PE icon when active (falls back to green dot in CLI mode).
         let hinst = GetModuleHandleW(null());
         let loaded = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
@@ -998,6 +1027,17 @@ unsafe fn create_tray_icon(active: bool) -> HICON {
                 pixels[y * size + x] = color;
             } else if d <= 6.8 {
                 pixels[y * size + x] = border;
+            }
+            // Crisp blue badge dot in top-right when an update is available (works even with ToastEnabled=0).
+            if has_update {
+                let ux = x as f32 - 12.2;
+                let uy = y as f32 - 3.6;
+                let ud = (ux * ux + uy * uy).sqrt();
+                if ud <= 2.6 {
+                    pixels[y * size + x] = 0xFF38BDF8;
+                } else if ud <= 3.7 {
+                    pixels[y * size + x] = border;
+                }
             }
         }
     }
@@ -1049,9 +1089,178 @@ fn show_balloon(app: &AppState, title: &str, text: &str) {
     }
 }
 
+fn set_popup_mode(app: &AppState, mode: PopupMode) {
+    if let Ok(mut slot) = app.popup_mode.lock() {
+        *slot = mode;
+    }
+    let hwnd = app.tray_hwnd.load(Ordering::Relaxed) as HWND;
+    if !hwnd.is_null() {
+        unsafe {
+            PostMessageW(hwnd, WM_UPDATE_POPUP, 0, 0);
+        }
+    }
+}
+
+fn fill_rgb(hdc: windows_sys::Win32::Graphics::Gdi::HDC, x1: i32, y1: i32, x2: i32, y2: i32, colorref: u32) {
+    unsafe {
+        let rc = RECT { left: x1, top: y1, right: x2, bottom: y2 };
+        let brush = CreateSolidBrush(colorref);
+        FillRect(hdc, &rc, brush);
+        DeleteObject(brush);
+    }
+}
+
+unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if let Some(app) = APP.get() {
+                let mode = app.popup_mode.lock().map(|m| m.clone()).unwrap_or(PopupMode::Hidden);
+                // Dark modern card (#1A1F29 -> BGR 0x291F1A) with thin border and emerald/cyan left stripe.
+                fill_rgb(hdc, 0, 0, POPUP_W, POPUP_H, 0x0029_1F1A);
+                let border = CreateSolidBrush(0x0059_463B);
+                let rc_all = RECT { left: 0, top: 0, right: POPUP_W, bottom: POPUP_H };
+                FrameRect(hdc, &rc_all, border);
+                DeleteObject(border);
+                let stripe = match mode {
+                    PopupMode::Downloading(_) => 0x00F8_BD38, // cyan-blue in BGR
+                    PopupMode::Checking => 0x0099_8877,
+                    _ => 0x0071_CC2E, // emerald #2ECC71 in BGR
+                };
+                fill_rgb(hdc, 0, 0, 4, POPUP_H, stripe);
+
+                let font_name = wide("Segoe UI");
+                let f_title = CreateFontW(
+                    -15, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
+                    OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                    (DEFAULT_PITCH | FF_SWISS) as u32, font_name.as_ptr(),
+                );
+                let f_sub = CreateFontW(
+                    -12, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32,
+                    OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32,
+                    (DEFAULT_PITCH | FF_SWISS) as u32, font_name.as_ptr(),
+                );
+
+                SetBkMode(hdc, TRANSPARENT as i32);
+
+                let (title, sub, show_btn) = match mode {
+                    PopupMode::Checking => (
+                        "Проверяю обновления...".to_string(),
+                        "Запрашиваю последний релиз на GitHub".to_string(),
+                        false,
+                    ),
+                    PopupMode::Available(v) => (
+                        format!("Доступен smart-t9 v{v}"),
+                        format!("У тебя сейчас v{CURRENT_VERSION} — обновиться за пару секунд?"),
+                        true,
+                    ),
+                    PopupMode::Downloading(v) => (
+                        format!("Обновляю до v{v}..."),
+                        "Скачиваю smart-t9.exe и сверяю SHA-256".to_string(),
+                        false,
+                    ),
+                    PopupMode::Hidden => (String::new(), String::new(), false),
+                };
+
+                let old_f = SelectObject(hdc, f_title);
+                SetTextColor(hdc, 0x00F8_F4F2);
+                let mut rc_t = RECT { left: 18, top: 12, right: POPUP_W - 38, bottom: 34 };
+                let wt = wide(&title);
+                DrawTextW(hdc, wt.as_ptr(), -1, &mut rc_t, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+                SelectObject(hdc, f_sub);
+                SetTextColor(hdc, 0x00B8_AAA0);
+                let mut rc_s = RECT { left: 18, top: 34, right: POPUP_W - 16, bottom: 54 };
+                let ws = wide(&sub);
+                DrawTextW(hdc, ws.as_ptr(), -1, &mut rc_s, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+                // Close "×"
+                SetTextColor(hdc, 0x00B8_AAA0);
+                let mut rc_x = RECT { left: BTN_CLS_X1, top: BTN_CLS_Y1, right: BTN_CLS_X2, bottom: BTN_CLS_Y2 };
+                let wx = wide("×");
+                DrawTextW(hdc, wx.as_ptr(), -1, &mut rc_x, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+                if show_btn {
+                    fill_rgb(hdc, BTN_UPD_X1, BTN_UPD_Y1, BTN_UPD_X2, BTN_UPD_Y2, 0x0060_AE27);
+                    SetTextColor(hdc, 0x00FF_FFFF);
+                    SelectObject(hdc, f_title);
+                    let mut rc_b = RECT { left: BTN_UPD_X1, top: BTN_UPD_Y1, right: BTN_UPD_X2, bottom: BTN_UPD_Y2 };
+                    let wb = wide("Обновиться");
+                    DrawTextW(hdc, wb.as_ptr(), -1, &mut rc_b, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                }
+
+                SelectObject(hdc, old_f);
+                DeleteObject(f_title);
+                DeleteObject(f_sub);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if x >= BTN_CLS_X1 && x <= BTN_CLS_X2 && y >= BTN_CLS_Y1 && y <= BTN_CLS_Y2 {
+                KillTimer(hwnd, POPUP_TIMER_ID);
+                ShowWindow(hwnd, SW_HIDE);
+            } else if x >= BTN_UPD_X1 && x <= BTN_UPD_X2 && y >= BTN_UPD_Y1 && y <= BTN_UPD_Y2 {
+                if let Some(app) = APP.get() {
+                    let can_click = matches!(
+                        app.popup_mode.lock().map(|m| m.clone()).unwrap_or(PopupMode::Hidden),
+                        PopupMode::Available(_)
+                    );
+                    if can_click {
+                        start_update_install(app);
+                    }
+                }
+            }
+            0
+        }
+        WM_TIMER => {
+            if wparam == POPUP_TIMER_ID {
+                KillTimer(hwnd, POPUP_TIMER_ID);
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn apply_popup_on_ui_thread(app: &AppState) {
+    let p_hwnd = app.popup_hwnd.load(Ordering::Relaxed) as HWND;
+    if p_hwnd.is_null() {
+        return;
+    }
+    let mode = app.popup_mode.lock().map(|m| m.clone()).unwrap_or(PopupMode::Hidden);
+    match mode {
+        PopupMode::Hidden => {
+            KillTimer(p_hwnd, POPUP_TIMER_ID);
+            ShowWindow(p_hwnd, SW_HIDE);
+        }
+        PopupMode::Checking | PopupMode::Available(_) | PopupMode::Downloading(_) => {
+            let mut work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut _, 0);
+            let x = work.right - POPUP_W - 16;
+            let y = work.bottom - POPUP_H - 16;
+            SetWindowPos(p_hwnd, HWND_TOPMOST, x, y, POPUP_W, POPUP_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            ShowWindow(p_hwnd, SW_SHOWNOACTIVATE);
+            InvalidateRect(p_hwnd, null(), 1);
+            if matches!(mode, PopupMode::Available(_)) {
+                SetTimer(p_hwnd, POPUP_TIMER_ID, 25_000, None);
+            } else {
+                KillTimer(p_hwnd, POPUP_TIMER_ID);
+            }
+        }
+    }
+}
+
 fn trigger_update_check(app: &Arc<AppState>, manual: bool) {
     if app.update_checking.swap(true, Ordering::SeqCst) {
         return;
+    }
+    if manual {
+        set_popup_mode(app, PopupMode::Checking);
     }
     let app = app.clone();
     let _ = thread::Builder::new()
@@ -1075,6 +1284,7 @@ fn trigger_update_check(app: &Arc<AppState>, manual: bool) {
                     }
                     update_tray_icon(&app, true);
                     if should_notify {
+                        set_popup_mode(&app, PopupMode::Available(ver.clone()));
                         show_balloon(
                             &app,
                             &format!("Доступен smart-t9 v{ver}"),
@@ -1086,10 +1296,13 @@ fn trigger_update_check(app: &Arc<AppState>, manual: bool) {
                     if let Ok(mut slot) = app.available_update.lock() {
                         *slot = None;
                     }
+                    if manual {
+                        set_popup_mode(&app, PopupMode::Hidden);
+                    }
                     update_tray_icon(&app, true);
                     if manual {
                         let title = wide(&format!("smart-t9 v{CURRENT_VERSION}"));
-                        let msg = wide("У тебя уже последняя версия.");
+                        let msg = wide(&format!("У тебя уже последняя версия (v{CURRENT_VERSION})."));
                         unsafe {
                             MessageBoxW(null_mut(), msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
                         }
@@ -1097,6 +1310,7 @@ fn trigger_update_check(app: &Arc<AppState>, manual: bool) {
                 }
                 Err(e) => {
                     if manual {
+                        set_popup_mode(&app, PopupMode::Hidden);
                         let title = wide(&format!("smart-t9 v{CURRENT_VERSION}"));
                         let msg = wide(&format!("Не удалось проверить обновления на GitHub:\n{e}"));
                         unsafe {
@@ -1119,6 +1333,7 @@ fn start_update_install(app: &Arc<AppState>) {
     if app.updating.swap(true, Ordering::SeqCst) {
         return;
     }
+    set_popup_mode(app, PopupMode::Downloading(info.version.clone()));
     let app = app.clone();
     let _ = thread::Builder::new()
         .name("smart-t9-update-apply".into())
@@ -1139,6 +1354,7 @@ fn start_update_install(app: &Arc<AppState>) {
                 }
                 Err(e) => {
                     app.updating.store(false, Ordering::SeqCst);
+                    set_popup_mode(&app, PopupMode::Hidden);
                     let title = wide(&format!("smart-t9 v{CURRENT_VERSION}"));
                     let msg = wide(&format!("Не удалось обновиться до v{}:\n{e}", info.version));
                     unsafe {
@@ -1173,7 +1389,7 @@ fn update_tray_icon(app: &AppState, force: bool) {
     app.last_tip_hash.store(sig, Ordering::Relaxed);
 
     unsafe {
-        let icon = create_tray_icon(active);
+        let icon = create_tray_icon(active, has_upd != 0);
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -1431,6 +1647,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             0
         }
+        WM_UPDATE_POPUP => {
+            if let Some(app) = APP.get() {
+                apply_popup_on_ui_thread(app);
+            }
+            0
+        }
         WM_CLOSE => {
             if let Some(app) = APP.get() {
                 app.running.store(false, Ordering::Relaxed);
@@ -1516,6 +1738,8 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         last_notified_tag: Mutex::new(String::new()),
         update_checking: AtomicBool::new(false),
         updating: AtomicBool::new(false),
+        popup_hwnd: AtomicIsize::new(0),
+        popup_mode: Mutex::new(PopupMode::Hidden),
         config: Mutex::new(cfg),
         user: Mutex::new(user),
         word: Mutex::new(LiveWord::new()),
@@ -1619,7 +1843,39 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         }
         app.tray_hwnd.store(hwnd as isize, Ordering::Relaxed);
 
-        let icon = create_tray_icon(app.enabled.load(Ordering::Relaxed));
+        let popup_cls = wide("SmartT9UpdatePopup");
+        let pwc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(popup_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), 32512usize as *const u16),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: popup_cls.as_ptr(),
+        };
+        RegisterClassW(&pwc);
+        let p_hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            popup_cls.as_ptr(),
+            wide("smart-t9 update").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            POPUP_W,
+            POPUP_H,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if !p_hwnd.is_null() {
+            app.popup_hwnd.store(p_hwnd as isize, Ordering::Relaxed);
+        }
+
+        let icon = create_tray_icon(app.enabled.load(Ordering::Relaxed), false);
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -1676,6 +1932,10 @@ pub fn run_daemon_with_model(base_dir: PathBuf, model: Arc<LanguageModel>, debug
         UnhookWindowsHookEx(kb);
         if !ms.is_null() {
             UnhookWindowsHookEx(ms);
+        }
+        let p_hwnd = app.popup_hwnd.load(Ordering::Relaxed) as HWND;
+        if !p_hwnd.is_null() {
+            DestroyWindow(p_hwnd);
         }
         Shell_NotifyIconW(NIM_DELETE, &nid);
         CloseHandle(mutex);
